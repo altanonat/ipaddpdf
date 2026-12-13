@@ -399,8 +399,6 @@ final class InkCanvasView: UIView {
         layer.contentsScale = displayContentsScale
         // Strokes must not be clipped by the canvas' own bounds rounding.
         clipsToBounds = false
-        // Crosshair cursor for Pencil hover (M2 iPad Pro) and pointer.
-        cursor = .crosshair
         // Double-tap (Pencil 2) toggles pen/eraser — see delegate below.
         let pencilInteraction = UIPencilInteraction()
         pencilInteraction.delegate = self
@@ -631,7 +629,7 @@ final class InkCanvasView: UIView {
         // Tilt shading: a more tilted pencil lays down a wider, heavier
         // line (altitude is π/2 when held vertically, →0 when flat).
         if touch.type == .pencil {
-            let flatness = min(1.0, max(0.0, (Float.pi / 2 - touch.altitude) / (Float.pi / 2)))
+            let flatness = min(1.0, max(0.0, (Float.pi / 2 - Float(touch.altitudeAngle)) / (Float.pi / 2)))
             pressure *= 1.0 + flatness * 0.35
         }
         return min(1.0, pressure)
