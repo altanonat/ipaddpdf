@@ -1,0 +1,695 @@
+import PDFKit
+import SwiftUI
+import UIKit
+
+// MARK: - ReaderView (SwiftUI wrapper)
+
+struct ReaderView: UIViewRepresentable {
+    let documentURL: URL
+    let coordinator: InkCoordinator
+
+    final class Coordinator {
+        var loadedURL: URL?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> FastReaderScrollView {
+        let view = FastReaderScrollView()
+        view.coordinator = coordinator
+        coordinator.readerView = view
+        if let doc = PDFDocument(url: documentURL) {
+            view.setDocument(doc)
+            context.coordinator.loadedURL = documentURL
+        }
+        view.applyTool(coordinator.tool)
+        return view
+    }
+
+    func updateUIView(_ uiView: FastReaderScrollView, context: Context) {
+        uiView.coordinator = coordinator
+        coordinator.readerView = uiView
+        if context.coordinator.loadedURL != documentURL {
+            context.coordinator.loadedURL = documentURL
+            if let doc = PDFDocument(url: documentURL) {
+                uiView.setDocument(doc)
+            }
+        }
+    }
+}
+
+// MARK: - FastReaderScrollView
+
+/// A deliberately simple, fast PDF scroll view:
+///
+/// * Pages are rendered with PDFKit's `thumbnail(with:rotation:)` into
+///   cached UIImages at the *current* zoom bucket — identical drawing
+///   quality to `PDFView`, but only for pages on screen (plus a margin).
+/// * During pinch-zoom the cached images are simply GPU-scaled (no work on
+///   the main thread); on zoom-settle, visible pages re-render sharply on a
+///   background serial queue.
+/// * Page views are created lazily around the viewport and dropped when far
+///   away, so memory stays bounded regardless of document length.
+/// * Ink canvas coordinates are PDF *display points* (origin top-left), so
+///   touch → Rust conversion is a division by nothing at all: `location(in:)`
+///   already returns un-zoomed page points.
+final class FastReaderScrollView: UIScrollView {
+    weak var coordinator: InkCoordinator?
+
+    private(set) var pages: [PDFPage] = []
+    private var pageSizes: [CGSize] = []     // displayed crop-box size per page
+    private var pageOffsets: [CGFloat] = []  // y origin of each page in content coords
+    private var maxPageWidth: CGFloat = 0
+
+    let contentView = UIView()
+    private var pageViews: [Int: PageView] = [:]
+    private var imageCache = NSCache<NSNumber, UIImage>()
+    private let renderQueue = DispatchQueue(label: "prink.render", qos: .userInitiated)
+
+    private var needsFit = true
+    private var lastBoundsSize: CGSize = .zero
+    private var lastVisibleRange: Range<Int>?
+    private var documentRef: PDFDocument?
+
+    private let topMargin: CGFloat = 24
+    private let spacing: CGFloat = 24
+    private let sideMargin: CGFloat = 24
+
+    override init(frame: CGRect) {
+        super.init(frame)
+        delegate = self
+        backgroundColor = .systemGray5
+        minimumZoomScale = 0.4
+        maximumZoomScale = 6.0
+        showsVerticalScrollIndicator = true
+        showsHorizontalScrollIndicator = false
+        contentInsetAdjustmentBehavior = .never
+        imageCache.countLimit = 48
+        imageCache.totalCostLimit = 220_000_000
+        contentView.backgroundColor = .clear
+        addSubview(contentView)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    // MARK: Document
+
+    func setDocument(_ doc: PDFDocument?) {
+        for pv in pageViews.values { pv.removeFromSuperview() }
+        pageViews.removeAll()
+        lastVisibleRange = nil
+        pages = []
+        pageSizes = []
+        pageOffsets = []
+        documentRef = doc
+        guard let doc else {
+            contentView.frame = .zero
+            contentSize = .zero
+            return
+        }
+        pages = (0..<doc.pageCount).compactMap { doc.page(at: $0) }
+        pageSizes = pages.map { $0.bounds(for: .cropBox).size }
+        maxPageWidth = pageSizes.map(\.width).max() ?? 0
+        needsFit = true
+        relayoutContent()
+        if bounds.width > 0 { fitWidth(animated: false) }
+        updateVisiblePages(forceRender: true)
+    }
+
+    func applyTool(_ tool: InkTool) {
+        // In Pen/Eraser mode the canvas owns single touches; only the pan
+        // gesture is disabled, so pinch-to-zoom keeps working (the zoom
+        // gesture is a separate recogniser). In Navigate mode the canvas
+        // is inert and the scroll view pans.
+        panGestureRecognizer.isEnabled = (tool == .navigate)
+        for pv in pageViews.values {
+            pv.inkCanvas.isUserInteractionEnabled = (tool != .navigate)
+        }
+    }
+
+    var currentPageIndex: Int? {
+        guard !pages.isEmpty else { return nil }
+        let midY = visibleContentRect().midY
+        return pageIndex(atY: midY)
+    }
+
+    func zoom(by factor: CGFloat) {
+        let target = min(max(zoomScale * factor, minimumZoomScale), maximumZoomScale)
+        needsFit = false
+        setZoomScale(target, animated: true)
+    }
+
+    func zoomToFit() {
+        needsFit = true
+        fitWidth(animated: true)
+    }
+
+    func reloadVisiblePages() {
+        for pv in pageViews.values { pv.reloadStrokes() }
+    }
+
+    func reloadPage(_ index: Int) {
+        pageViews[index]?.reloadStrokes()
+    }
+
+    // MARK: Layout
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if bounds.size != lastBoundsSize {
+            let hadSize = lastBoundsSize != .zero
+            lastBoundsSize = bounds.size
+            if documentRef != nil {
+                relayoutContent()
+                if needsFit {
+                    fitWidth(animated: false)
+                } else if hadSize {
+                    // Keep the user's zoom; just refresh what's on screen.
+                    updateVisiblePages(forceRender: false)
+                }
+            }
+        }
+    }
+
+    private func relayoutContent() {
+        guard !pages.isEmpty else { return }
+        pageOffsets.removeAll(keepingCapacity: true)
+        var y = topMargin
+        for i in pages.indices {
+            pageOffsets.append(y)
+            y += pageSizes[i].height + spacing
+        }
+        let totalHeight = y - spacing + topMargin
+        let width = maxPageWidth + sideMargin * 2
+        contentView.frame = CGRect(x: 0, y: 0, width: width, height: totalHeight)
+        contentSize = CGSize(width: width, height: totalHeight)
+        for (i, pv) in pageViews {
+            pv.frame = frame(forPage: i)
+        }
+    }
+
+    private func frame(forPage i: Int) -> CGRect {
+        let size = pageSizes[i]
+        let x = sideMargin + (maxPageWidth - size.width) / 2
+        return CGRect(x: x, y: pageOffsets[i], width: size.width, height: size.height)
+    }
+
+    private func fitWidth(animated: Bool) {
+        guard bounds.width > 0, let first = pageSizes.first else { return }
+        let target = (bounds.width - sideMargin * 2) / first.width
+        let clamped = min(max(target, minimumZoomScale), maximumZoomScale)
+        needsFit = false
+        setZoomScale(clamped, animated: animated)
+    }
+
+    // MARK: Visible pages
+
+    private func visibleContentRect() -> CGRect {
+        convert(bounds, to: contentView)
+    }
+
+    private func pageIndex(atY y: CGFloat) -> Int {
+        var lo = 0
+        var hi = pages.count - 1
+        var ans = 0
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            if pageOffsets[mid] <= y {
+                ans = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        return ans
+    }
+
+    private func visibleRange(expansionScreens: CGFloat) -> Range<Int>? {
+        guard !pages.isEmpty, bounds.height > 0 else { return nil }
+        var rect = visibleContentRect()
+        rect.origin.y -= rect.height * expansionScreens
+        rect.size.height *= 1 + expansionScreens * 2
+        let start = max(0, pageIndex(atY: rect.minY) - 1)
+        let end = min(pages.count, pageIndex(atY: rect.maxY) + 2)
+        guard end > start else { return nil }
+        return start..<end
+    }
+
+    private var scaleBucket: Int {
+        Int((zoomScale * UIScreen.main.scale * 10).rounded())
+    }
+
+    private func updateVisiblePages(forceRender: Bool) {
+        guard !pages.isEmpty, bounds.width > 0 else { return }
+        guard let range = visibleRange(expansionScreens: 1.2) else { return }
+        if !forceRender, let last = lastVisibleRange, last == range { return }
+        lastVisibleRange = range
+
+        // Drop page views that are far off screen (bounded memory).
+        let keepLo = max(0, range.lowerBound - 3)
+        let keepHi = min(pages.count, range.upperBound + 3)
+        for idx in Array(pageViews.keys) where idx < keepLo || idx >= keepHi {
+            pageViews[idx]?.removeFromSuperview()
+            pageViews.removeValue(forKey: idx)
+        }
+
+        let bucket = scaleBucket
+        for idx in range {
+            let pv = ensurePageView(idx)
+            pv.inkCanvas.isUserInteractionEnabled = (coordinator?.tool ?? .pen) != .navigate
+            if forceRender || pv.imageView.image == nil || pv.renderedBucket != bucket {
+                requestRender(idx, into: pv)
+            }
+        }
+    }
+
+    private func ensurePageView(_ idx: Int) -> PageView {
+        if let existing = pageViews[idx] { return existing }
+        let pv = PageView(pageIndex: idx, pageSize: pageSizes[idx], frame: frame(forPage: idx))
+        pv.inkCanvas.coordinator = coordinator
+        pv.inkCanvas.pageIndex = idx
+        pv.updateInkScale(zoomScale)
+        contentView.addSubview(pv)
+        pageViews[idx] = pv
+        pv.reloadStrokes()
+        return pv
+    }
+
+    private func requestRender(_ idx: Int, into pv: PageView) {
+        let bucket = scaleBucket
+        pv.requestedBucket = bucket
+        let key = NSNumber(value: idx * 1_000_000 + bucket)
+        if let cached = imageCache.object(forKey: key) {
+            pv.imageView.image = cached
+            pv.renderedBucket = bucket
+            return
+        }
+        let page = pages[idx]
+        let sizePt = pageSizes[idx]
+        // Render at the current zoom (times screen scale), capped to a
+        // 4096 px longest edge to bound memory on huge pages.
+        var renderScale = max(zoomScale * UIScreen.main.scale, 1.0)
+        let maxDim: CGFloat = 4096
+        let longest = max(sizePt.width, sizePt.height) * renderScale
+        if longest > maxDim { renderScale *= maxDim / longest }
+        let target = CGSize(width: max(1, (sizePt.width * renderScale).rounded()),
+                            height: max(1, (sizePt.height * renderScale).rounded()))
+        let rotation = page.rotation
+        renderQueue.async { [weak self] in
+            guard let image = page.thumbnail(with: target, rotation: rotation) else { return }
+            self?.imageCache.setObject(image, forKey: key, cost: Int(target.width * target.height * 4))
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let current = self.pageViews[idx], current === pv,
+                      current.requestedBucket == bucket else { return }
+                current.imageView.image = image
+                current.renderedBucket = bucket
+            }
+        }
+    }
+}
+
+extension FastReaderScrollView: UIScrollViewDelegate {
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? { contentView }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        updateVisiblePages(forceRender: false)
+    }
+
+    func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+        updateVisiblePages(forceRender: true)
+        for pv in pageViews.values { pv.updateInkScale(scale) }
+    }
+}
+
+// MARK: - PageView
+
+final class PageView: UIView {
+    let pageIndex: Int
+    let pageSize: CGSize
+    let imageView = UIImageView()
+    let inkCanvas: InkCanvasView
+
+    var renderedBucket = 0
+    var requestedBucket = 0
+
+    init(pageIndex: Int, pageSize: CGSize, frame: CGRect) {
+        self.pageIndex = pageIndex
+        self.pageSize = pageSize
+        inkCanvas = InkCanvasView(frame: CGRect(origin: .zero, size: pageSize))
+        super.init(frame: frame)
+        backgroundColor = .white
+        layer.borderWidth = 1.0 / UIScreen.main.scale
+        layer.borderColor = UIColor.separator.cgColor
+
+        imageView.frame = bounds
+        imageView.contentMode = .scaleToFill
+        imageView.isUserInteractionEnabled = false
+        addSubview(imageView)
+        addSubview(inkCanvas)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func reloadStrokes() { inkCanvas.reloadStrokes() }
+    func updateInkScale(_ zoom: CGFloat) { inkCanvas.updateContentsScale(zoom) }
+}
+
+// MARK: - InkCanvasView
+
+/// Pencil canvas for one page. All committed geometry lives in the Rust
+/// core; this view only streams touch batches into it and renders the
+/// resulting polylines as shape layers.
+///
+/// Low-latency drawing strategy (standard for ink apps):
+/// * coalesced touches are committed to Rust immediately and appended to
+///   the live layer as a simple stroked path (no per-point work on main);
+/// * predicted touches are smoothed by Rust (`prink_smooth_preview`) and
+///   shown on a cheap preview layer that tracks ahead of the committed
+///   stroke — they are discarded, never stored;
+/// * on pen-up the stroke is finalised in Rust (Chaikin + RDP simplify +
+///   variable widths) and replaced by a single filled-outline shape layer.
+final class InkCanvasView: UIView {
+    weak var coordinator: InkCoordinator?
+    var pageIndex: Int = 0
+
+    private var strokeLayers: [UInt64: CAShapeLayer] = [:]
+    private var liveLayer: CAShapeLayer?
+    private var livePath = CGMutablePath()
+    private var predictedLayer: CAShapeLayer?
+
+    private var activeTouch: UITouch?
+    private var activeStrokeID: UInt64 = 0
+    private var strokeStartTimestamp: TimeInterval = 0
+    private var lastCommittedPoint: CGPoint = .zero
+    private var displayContentsScale: CGFloat = UIScreen.main.scale
+
+    override init(frame: CGRect) {
+        super.init(frame)
+        backgroundColor = .clear
+        isMultipleTouchEnabled = false
+        layer.contentsScale = displayContentsScale
+        // Strokes must not be clipped by the canvas' own bounds rounding.
+        clipsToBounds = false
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    // MARK: Reload from Rust
+
+    func reloadStrokes() {
+        guard let coordinator else { return }
+        let ids = coordinator.ink.pageStrokeIDs(page: UInt32(pageIndex))
+        let wanted = Set(ids)
+        for (id, layer) in strokeLayers where !wanted.contains(id) {
+            layer.removeFromSuperlayer()
+            strokeLayers.removeValue(forKey: id)
+        }
+        for id in ids {
+            guard let data = coordinator.ink.strokeData(id: id) else { continue }
+            strokeLayers[id]?.removeFromSuperlayer()
+            let layer = makeCommittedLayer(data)
+            self.layer.addSublayer(layer)
+            strokeLayers[id] = layer
+        }
+    }
+
+    func updateContentsScale(_ zoom: CGFloat) {
+        let s = min(4.0, UIScreen.main.scale * max(zoom, 1.0))
+        displayContentsScale = s
+        layer.contentsScale = s
+        for l in strokeLayers.values { l.contentsScale = s }
+        liveLayer?.contentsScale = s
+        predictedLayer?.contentsScale = s
+    }
+
+    // MARK: Touches
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = touches.first, accepted(touch), activeTouch == nil,
+              let coordinator else { return }
+        let loc = touch.location(in: self)
+
+        if coordinator.tool == .eraser {
+            activeTouch = touch
+            erase(at: loc)
+            return
+        }
+        guard coordinator.tool == .pen else { return }
+
+        let color = UIColor(coordinator.inkColor)
+        let startMs = UInt64(max(0, touch.timestamp * 1000))
+        let id = coordinator.ink.beginStroke(
+            page: UInt32(pageIndex),
+            colorARGB: color.argbValue,
+            baseWidth: Float(coordinator.penWidth),
+            opacity: 1.0,
+            startTimeMs: startMs
+        )
+        guard id != 0 else { return }
+        activeStrokeID = id
+        activeTouch = touch
+        strokeStartTimestamp = touch.timestamp
+        lastCommittedPoint = loc
+
+        sendSamples([(touch, loc)], strokeID: id)
+
+        let live = makeStrokeLayer(color: color.withAlphaComponent(0.9), lineWidth: CGFloat(coordinator.penWidth))
+        livePath.removeAllSubpaths()
+        livePath.move(to: loc)
+        live.path = livePath.copy(using: nil)
+        layer.addSublayer(live)
+        liveLayer = live
+
+        let preview = makeStrokeLayer(color: color.withAlphaComponent(0.45), lineWidth: CGFloat(coordinator.penWidth))
+        preview.isHidden = true
+        layer.addSublayer(preview)
+        predictedLayer = preview
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let coordinator, let active = activeTouch, touches.contains(active) else { return }
+        let touch = active
+        let loc = touch.location(in: self)
+
+        if coordinator.tool == .eraser {
+            erase(at: loc)
+            return
+        }
+        guard coordinator.tool == .pen, activeStrokeID != 0 else { return }
+
+        // Commit coalesced samples (+ the current one).
+        var samples: [(UITouch, CGPoint)] = []
+        if let coalesced = event?.coalescedTouches(for: touch) {
+            samples = coalesced.map { ($0, $0.location(in: self)) }
+        }
+        if samples.last?.1 != loc {
+            samples.append((touch, loc))
+        }
+        sendSamples(samples, strokeID: activeStrokeID)
+        for (_, p) in samples {
+            livePath.addLine(to: p)
+            lastCommittedPoint = p
+        }
+        liveLayer?.path = livePath.copy(using: nil)
+
+        // Preview the predicted tail (smoothed in Rust, never stored).
+        if let predicted = event?.predictedTouches(for: touch), !predicted.isEmpty {
+            var px: [Float] = [Float(lastCommittedPoint.x)]
+            var py: [Float] = [Float(lastCommittedPoint.y)]
+            for t in predicted {
+                let p = t.location(in: self)
+                px.append(Float(p.x))
+                py.append(Float(p.y))
+            }
+            let zoom = coordinator.readerView?.zoomScale ?? 1.0
+            let epsilon = Float(0.8 / max(zoom * UIScreen.main.scale, 1.0))
+            let smoothed = RustInkDocument.smoothPreview(xs: px, ys: py, epsilon: epsilon)
+            let path = CGMutablePath()
+            if let f = smoothed.xs.first {
+                path.move(to: CGPoint(x: CGFloat(f), y: CGFloat(smoothed.ys[0])))
+                for i in 1..<min(smoothed.xs.count, smoothed.ys.count) {
+                    path.addLine(to: CGPoint(x: CGFloat(smoothed.xs[i]), y: CGFloat(smoothed.ys[i])))
+                }
+            }
+            predictedLayer?.path = path
+            predictedLayer?.isHidden = false
+        } else {
+            predictedLayer?.isHidden = true
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let coordinator, let active = activeTouch, touches.contains(active) else { return }
+        if coordinator.tool == .pen && activeStrokeID != 0 {
+            var samples: [(UITouch, CGPoint)] = []
+            if let coalesced = event?.coalescedTouches(for: active) {
+                samples = coalesced.map { ($0, $0.location(in: self)) }
+            }
+            let loc = active.location(in: self)
+            if samples.last?.1 != loc { samples.append((active, loc)) }
+            sendSamples(samples, strokeID: activeStrokeID)
+
+            let zoom = coordinator.readerView?.zoomScale ?? 1.0
+            let epsilon = Float(0.8 / max(zoom * UIScreen.main.scale, 1.0))
+            coordinator.ink.finalizeStroke(id: activeStrokeID, epsilon: epsilon)
+
+            liveLayer?.removeFromSuperlayer()
+            predictedLayer?.removeFromSuperlayer()
+            if let data = coordinator.ink.strokeData(id: activeStrokeID) {
+                let layer = makeCommittedLayer(data)
+                self.layer.addSublayer(layer)
+                strokeLayers[activeStrokeID] = layer
+            }
+            coordinator.bump()
+            coordinator.saveSoon()
+        }
+        clearLiveState()
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let active = activeTouch, touches.contains(active) else { return }
+        if activeStrokeID != 0 {
+            coordinator?.ink.cancelStroke(id: activeStrokeID)
+        }
+        liveLayer?.removeFromSuperlayer()
+        predictedLayer?.removeFromSuperlayer()
+        clearLiveState()
+    }
+
+    private func clearLiveState() {
+        activeTouch = nil
+        activeStrokeID = 0
+        liveLayer = nil
+        predictedLayer = nil
+        livePath.removeAllSubpaths()
+    }
+
+    // MARK: Helpers
+
+    private func accepted(_ touch: UITouch) -> Bool {
+        guard let coordinator else { return false }
+        if touch.type == .pencil { return true }
+        if coordinator.allowFingerDrawing && (touch.type == .direct || touch.type == .indirect) { return true }
+        #if targetEnvironment(simulator)
+        if touch.type == .mouse { return true }
+        #endif
+        return false
+    }
+
+    private func touchPressure(_ touch: UITouch) -> Float {
+        if touch.maximumPossibleForce > 0, touch.force > 0 {
+            return Float(min(1.0, touch.force / touch.maximumPossibleForce))
+        }
+        return 0.5
+    }
+
+    private func sendSamples(_ samples: [(UITouch, CGPoint)], strokeID: UInt64) {
+        guard let coordinator, !samples.isEmpty else { return }
+        let xs = samples.map { Float($0.1.x) }
+        let ys = samples.map { Float($0.1.y) }
+        let ps = samples.map { touchPressure($0.0) }
+        let ts = samples.map { UInt32(max(0, ($0.0.timestamp - strokeStartTimestamp) * 1000)) }
+        coordinator.ink.extendStroke(id: strokeID, xs: xs, ys: ys, pressures: ps, tMs: ts)
+    }
+
+    private func erase(at point: CGPoint) {
+        guard let coordinator else { return }
+        let radius = Float(max(14.0, coordinator.penWidth * 3))
+        let removed = coordinator.ink.eraseAt(page: UInt32(pageIndex), x: Float(point.x), y: Float(point.y), radius: radius)
+        guard removed > 0 else { return }
+        // Drop layers for strokes that no longer exist (cheap page scan).
+        let alive = Set(coordinator.ink.pageStrokeIDs(page: UInt32(pageIndex)))
+        for (id, layer) in strokeLayers where !alive.contains(id) {
+            layer.removeFromSuperlayer()
+            strokeLayers.removeValue(forKey: id)
+        }
+        coordinator.bump()
+        coordinator.saveSoon()
+    }
+
+    private func makeStrokeLayer(color: UIColor, lineWidth: CGFloat) -> CAShapeLayer {
+        let layer = CAShapeLayer()
+        layer.bounds = bounds
+        layer.anchorPoint = CGPoint(x: 0, y: 0)
+        layer.position = .zero
+        layer.fillColor = nil
+        layer.strokeColor = color.cgColor
+        layer.lineWidth = lineWidth
+        layer.lineCap = .round
+        layer.lineJoin = .round
+        layer.contentsScale = displayContentsScale
+        return layer
+    }
+
+    private func makeCommittedLayer(_ data: RustStrokeData) -> CAShapeLayer {
+        let layer = CAShapeLayer()
+        layer.fillColor = data.color.withAlphaComponent(CGFloat(data.opacity)).cgColor
+        layer.strokeColor = nil
+        layer.contentsScale = displayContentsScale
+
+        let path = Self.variableWidthPath(xs: data.xs, ys: data.ys, widths: data.widths)
+        let pad = CGFloat(data.baseWidth) * 0.75 + 2
+        var rect = path.boundingBox.insetBy(dx: -pad, dy: -pad)
+        rect = rect.intersection(CGRect(origin: .zero, size: bounds.size))
+        if rect.isNull || rect.isEmpty {
+            rect = CGRect(origin: .zero, size: bounds.size)
+        }
+        // Anchor at top-left so the layer's frame maps 1:1 onto page coords;
+        // the path is translated by -rect.origin to match.
+        var transform = CGAffineTransform(translationX: -rect.origin.x, y: -rect.origin.y)
+        let shifted = CGMutablePath()
+        shifted.addPath(path, transform: &transform)
+        layer.path = shifted
+        layer.bounds = CGRect(origin: .zero, size: rect.size)
+        layer.anchorPoint = CGPoint(x: 0, y: 0)
+        layer.position = rect.origin
+        return layer
+    }
+
+    /// Filled-outline path for a variable-width stroke: offset both sides by
+    /// the per-point half-width, close the shape, and add round end caps.
+    static func variableWidthPath(xs: [Float], ys: [Float], widths: [Float]) -> CGPath {
+        let path = CGMutablePath()
+        let n = min(xs.count, min(ys.count, widths.count))
+        guard n > 0 else { return path }
+        if n == 1 {
+            let r = CGFloat(widths[0]) / 2
+            let c = CGPoint(x: CGFloat(xs[0]), y: CGFloat(ys[0]))
+            path.addEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
+            return path
+        }
+        var left: [CGPoint] = []
+        var right: [CGPoint] = []
+        left.reserveCapacity(n)
+        right.reserveCapacity(n)
+        for i in 0..<n {
+            let prev = i > 0 ? CGPoint(x: CGFloat(xs[i - 1]), y: CGFloat(ys[i - 1])) : CGPoint(x: CGFloat(xs[i]), y: CGFloat(ys[i]))
+            let next = i < n - 1 ? CGPoint(x: CGFloat(xs[i + 1]), y: CGFloat(ys[i + 1])) : CGPoint(x: CGFloat(xs[i]), y: CGFloat(ys[i]))
+            var dx = next.x - prev.x
+            var dy = next.y - prev.y
+            let len = (dx * dx + dy * dy).squareRoot()
+            if len > 0 {
+                dx /= len
+                dy /= len
+            }
+            // Normal (-dy, dx); fall back to vertical normal for a dot segment.
+            let nx = len > 0 ? -dy : 0.0
+            let ny = len > 0 ? dx : 1.0
+            let hw = CGFloat(widths[i]) / 2
+            let c = CGPoint(x: CGFloat(xs[i]), y: CGFloat(ys[i]))
+            left.append(CGPoint(x: c.x + nx * hw, y: c.y + ny * hw))
+            right.append(CGPoint(x: c.x - nx * hw, y: c.y - ny * hw))
+        }
+        path.move(to: left[0])
+        for p in left.dropFirst() { path.addLine(to: p) }
+        for p in right.reversed() { path.addLine(to: p) }
+        path.closeSubpath()
+        // Round caps.
+        for (i, radii) in [(0, widths[0]), (n - 1, widths[n - 1])] {
+            let r = CGFloat(radii) / 2
+            let c = CGPoint(x: CGFloat(xs[i]), y: CGFloat(ys[i]))
+            path.addEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
+        }
+        return path
+    }
+}

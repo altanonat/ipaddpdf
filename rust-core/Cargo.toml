@@ -1,0 +1,22 @@
+[package]
+name = "prink-core"
+version = "1.0.0"
+edition = "2021"
+description = "High-performance Apple Pencil ink engine for the iPad PDF reader"
+license = "MIT"
+build = false
+
+[lib]
+name = "prink_core"
+crate-type = ["staticlib", "rlib"]
+
+# The release profile is tuned for an latency-sensitive drawing path:
+# maximum optimisation, single codegen unit and fat LTO so the hot
+# smoothing / simplification loops compile to tight code.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+incremental = false

@@ -1,0 +1,201 @@
+use prink_core::ffi::*;
+use prink_core::geometry;
+use prink_core::ink::InkDocument;
+use std::ffi::CString;
+use std::path::PathBuf;
+
+fn temp_path(name: &str) -> PathBuf {
+    let mut p = std::env::temp_dir();
+    p.push(format!("prink-test-{}-{name}.ink", std::process::id()));
+    p
+}
+
+#[test]
+fn chaikin_preserves_endpoints_and_grows() {
+    let v = vec![0.0f32, 10.0, 10.0, 20.0];
+    let out = geometry::chaikin_values(&v);
+    assert_eq!(out.first(), Some(&0.0));
+    assert_eq!(out.last(), Some(&20.0));
+    assert_eq!(out.len(), 2 * v.len());
+}
+
+#[test]
+fn simplify_collinear_collapses() {
+    let xs: Vec<f32> = (0..100).map(|i| i as f32).collect();
+    let ys: Vec<f32> = (0..100).map(|i| i as f32 * 2.0).collect();
+    let keep = geometry::simplify_rdp(&xs, &ys, 0.5);
+    assert!(keep.len() <= 2, "collinear kept {}", keep.len());
+    // A spike much larger than epsilon must survive.
+    let mut ys2 = ys.clone();
+    ys2[50] += 10.0;
+    let keep2 = geometry::simplify_rdp(&xs, &ys2, 0.5);
+    assert!(keep2.contains(&50));
+    assert!(keep2.len() < 100);
+}
+
+#[test]
+fn stroke_lifecycle_simplify_and_widths() {
+    let mut doc = InkDocument::new();
+    let id = doc.begin_stroke(0, 0xFF112233, 3.0, 1.0, 0);
+    // 200 near-collinear samples, 5 ms apart.
+    let xs: Vec<f32> = (0..200).map(|i| i as f32 * 2.0).collect();
+    let ys: Vec<f32> = (0..200).map(|i| (i as f32 * 0.1).sin()).collect();
+    let ps: Vec<f32> = vec![0.8; 200];
+    let ts: Vec<u32> = (0..200).map(|i| i as u32 * 5).collect();
+    doc.extend_stroke(id, &xs, &ys, &ps, &ts).unwrap();
+    let n = doc.finalize_stroke(id, 0.5).unwrap();
+    assert!(n < 200, "expected simplification, got {n}");
+    let s = doc.get(id).unwrap();
+    assert_eq!(s.points.width.len(), s.points.len());
+    assert!(s.points.width.iter().all(|w| *w > 0.0 && w.is_finite()));
+    assert!(s.bounds.0 <= s.bounds.2 && s.bounds.1 <= s.bounds.3);
+    assert_eq!(doc.page_stroke_count(0), 1);
+}
+
+#[test]
+fn undo_redo_add_and_erase() {
+    let mut doc = InkDocument::new();
+    for k in 0..3 {
+        let id = doc.begin_stroke(1, 0xFF000000, 2.0, 1.0, 0);
+        let xs = vec![10.0 + k as f32 * 100.0, 60.0 + k as f32 * 100.0];
+        let ys = vec![10.0, 10.0];
+        let ps = vec![0.5, 0.5];
+        let ts = vec![0u32, 10];
+        doc.extend_stroke(id, &xs, &ys, &ps, &ts).unwrap();
+        doc.finalize_stroke(id, 0.5).unwrap();
+    }
+    assert_eq!(doc.page_stroke_count(1), 3);
+    // Erase the middle stroke by its midpoint.
+    let removed = doc.erase_at(1, 110.0, 10.0, 4.0);
+    assert_eq!(removed.len(), 1);
+    assert_eq!(doc.page_stroke_count(1), 2);
+    // Undo erase -> back to 3. Undo add -> 2. Redo add -> 3.
+    doc.undo().unwrap();
+    assert_eq!(doc.page_stroke_count(1), 3);
+    doc.undo().unwrap();
+    assert_eq!(doc.page_stroke_count(1), 2);
+    doc.redo().unwrap();
+    assert_eq!(doc.page_stroke_count(1), 3);
+    // Clear page + undo.
+    assert_eq!(doc.clear_page(1), 3);
+    assert_eq!(doc.page_stroke_count(1), 0);
+    doc.undo().unwrap();
+    assert_eq!(doc.page_stroke_count(1), 3);
+}
+
+#[test]
+fn visible_query_uses_spatial_bounds() {
+    let mut doc = InkDocument::new();
+    let id = doc.begin_stroke(0, 0xFF000000, 2.0, 1.0, 0);
+    doc.extend_stroke(id, &[10.0, 20.0], &[10.0, 20.0], &[0.5, 0.5], &[0, 10])
+        .unwrap();
+    doc.finalize_stroke(id, 0.5).unwrap();
+    let hit = doc.visible_stroke_ids(0, (0.0, 0.0, 50.0, 50.0));
+    assert_eq!(hit, vec![id]);
+    let miss = doc.visible_stroke_ids(0, (500.0, 500.0, 600.0, 600.0));
+    assert!(miss.is_empty());
+}
+
+#[test]
+fn storage_roundtrip_and_corruption() {
+    let mut doc = InkDocument::new();
+    let id = doc.begin_stroke(2, 0x80112233, 4.5, 0.75, 1234);
+    let xs = vec![1.0, 5.0, 9.0];
+    let ys = vec![2.0, 3.0, 4.0];
+    let ps = vec![0.25, 0.5, 0.75];
+    let ts = vec![0u32, 16, 32];
+    doc.extend_stroke(id, &xs, &ys, &ps, &ts).unwrap();
+    doc.finalize_stroke(id, 0.1).unwrap();
+
+    let bytes = doc.to_bytes();
+    let loaded = InkDocument::from_bytes(&bytes).expect("roundtrip");
+    let s = loaded.get(id).expect("stroke survives");
+    assert_eq!(s.page, 2);
+    assert_eq!(s.color_argb, 0x80112233);
+    assert!((s.opacity - 0.75).abs() < 0.01);
+    assert_eq!(s.points.x, doc.get(id).unwrap().points.x);
+
+    // Truncated + garbage inputs must error, not panic.
+    assert!(InkDocument::from_bytes(&bytes[..bytes.len() - 3]).is_err());
+    assert!(InkDocument::from_bytes(b"NOPE....garbage").is_err());
+    assert!(InkDocument::from_bytes(&[]).is_err());
+
+    // File roundtrip via atomic save.
+    let path = temp_path("roundtrip");
+    doc.save_to_path(&path).expect("save");
+    let loaded2 = InkDocument::load_from_path(&path).expect("load");
+    assert_eq!(loaded2.stroke_count(), 1);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn display_to_pdf_all_rotations() {
+    // Native page 200x300. Display coords for rot 90 are 300 wide x 200 tall.
+    let conv = |x: f32, y: f32, rot: i32| {
+        let mut xs = vec![x];
+        let mut ys = vec![y];
+        geometry::display_to_pdf_points(&mut xs, &mut ys, 200.0, 300.0, rot);
+        (xs[0], ys[0])
+    };
+    assert_eq!(conv(10.0, 20.0, 0), (10.0, 280.0));
+    assert_eq!(conv(0.0, 0.0, 0), (0.0, 300.0));
+    assert_eq!(conv(10.0, 20.0, 180), (190.0, 280.0));
+    assert_eq!(conv(10.0, 20.0, 90), (180.0, 10.0));
+    assert_eq!(conv(10.0, 20.0, 270), (20.0, 290.0));
+    // Negative / wrapped rotations normalise.
+    assert_eq!(conv(10.0, 20.0, -90), conv(10.0, 20.0, 270));
+    assert_eq!(conv(10.0, 20.0, 450), conv(10.0, 20.0, 90));
+}
+
+#[test]
+fn ffi_smoke_and_null_safety() {
+    // Null-safety: every documented sentinel.
+    assert_eq!(prink_stroke_count(std::ptr::null_mut()), u32::MAX);
+    assert_eq!(prink_begin_stroke(std::ptr::null_mut(), 0, 0, 1.0, 1.0, 0), 0);
+    prink_free(std::ptr::null_mut()); // must not crash
+
+    let doc = prink_new();
+    assert!(!doc.is_null());
+    let id = prink_begin_stroke(doc, 0, 0xFF000000, 3.0, 1.0, 0);
+    assert!(id > 0);
+    let xs = [0.0f32, 10.0, 20.0];
+    let ys = [0.0f32, 5.0, 0.0];
+    let ps = [0.5f32; 3];
+    let ts = [0u32, 10, 20];
+    assert!(prink_extend_stroke(doc, id, xs.as_ptr(), ys.as_ptr(), ps.as_ptr(), ts.as_ptr(), 3) >= 0);
+    assert!(prink_finalize_stroke(doc, id, 0.5) >= 0);
+    assert_eq!(prink_stroke_count(doc), 1);
+
+    // Copy-out protocol: too-small buffer returns required count.
+    let need = prink_stroke_points(doc, id, std::ptr::null_mut(), std::ptr::null_mut(),
+                                    std::ptr::null_mut(), std::ptr::null_mut(), 0);
+    assert!(need > 0 && need < 100);
+    let mut bx = vec![0f32; need as usize];
+    let mut by = vec![0f32; need as usize];
+    let mut bp = vec![0f32; need as usize];
+    let mut bw = vec![0f32; need as usize];
+    let wrote = prink_stroke_points(doc, id, bx.as_mut_ptr(), by.as_mut_ptr(),
+                                    bp.as_mut_ptr(), bw.as_mut_ptr(), need);
+    assert_eq!(wrote, need);
+
+    // Display->PDF FFI mutates in place.
+    let mut ex = [10.0f32];
+    let mut ey = [20.0f32];
+    assert_eq!(prink_display_to_pdf(ex.as_mut_ptr(), ey.as_mut_ptr(), 1, 200.0, 300.0, 0), 0);
+    assert_eq!((ex[0], ey[0]), (10.0, 280.0));
+
+    // Save/load through the C ABI.
+    let path = temp_path("ffi");
+    let cpath = CString::new(path.to_str().unwrap()).unwrap();
+    assert_eq!(prink_save(doc, cpath.as_ptr()), 0);
+    let loaded = prink_load(cpath.as_ptr());
+    assert!(!loaded.is_null());
+    assert_eq!(prink_stroke_count(loaded), 1);
+    prink_free(loaded);
+    prink_free(doc);
+    let _ = std::fs::remove_file(&path);
+
+    // Loading a missing file returns null (no panic).
+    let missing = CString::new(temp_path("missing").to_str().unwrap()).unwrap();
+    assert!(prink_load(missing.as_ptr()).is_null());
+}

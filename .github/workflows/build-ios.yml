@@ -1,0 +1,77 @@
+name: Build iPad IPA (unsigned)
+
+# Builds the Rust core + Swift app on a hosted Mac and uploads an UNSIGNED
+# .ipa artifact. Sign/install it with AltStore or Sideloadly using a free
+# Apple ID (7-day expiry, refresh to renew), or re-sign it with a paid
+# developer account for TestFlight/App Store. See README.md ("Install").
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build unsigned IPA
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Show toolchain versions
+        run: |
+          xcodebuild -version
+          swift --version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Install Rust (with iOS targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Build Rust static library (device)
+        env:
+          ACTION: build
+          CONFIGURATION: Release
+          EFFECTIVE_PLATFORM_NAME: -iphoneos
+        run: ./scripts/build-rust.sh
+
+      - name: Build app (unsigned)
+        run: |
+          xcodebuild build \
+            -project PDFReader.xcodeproj \
+            -scheme PDFReader \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Package .ipa
+        run: |
+          APP="$(find build/DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n 1)"
+          echo "App bundle: $APP"
+          test -n "$APP"
+          rm -rf build/Payload
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          (cd build && zip -qry PDFReader.unsigned.ipa Payload)
+          ls -lh build/PDFReader.unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PDFReader-unsigned-ipa
+          path: build/PDFReader.unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30

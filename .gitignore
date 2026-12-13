@@ -1,0 +1,13 @@
+# Build products (rebuilt in CI / by Xcode run-script phases)
+rust-core/target/
+build/
+DerivedData/
+*.ipa
+BundleLibraries/libprink_core.a
+
+# Xcode user state
+xcuserdata/
+*.xcuserstate
+*.xccheckout
+
+.DS_Store
