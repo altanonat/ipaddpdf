@@ -89,6 +89,8 @@ pub struct Stroke {
     pub points: StrokePoints,
     /// Centerline bounds expanded by half the maximum width.
     pub bounds: (f32, f32, f32, f32),
+    /// Cached maximum sample width (eraser tolerance without rescanning).
+    pub max_width: f32,
     /// Tombstone flag: deleted strokes keep their slot (and id stability)
     /// until the next save/load compaction.
     pub deleted: bool,
@@ -105,6 +107,7 @@ impl Stroke {
             start_time_ms,
             points: StrokePoints::new(),
             bounds: (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY),
+            max_width: 0.0,
             deleted: false,
         }
     }
@@ -126,25 +129,33 @@ impl Stroke {
     }
 
     fn recompute_bounds(&mut self) {
-        self.bounds = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
-        let pts = std::mem::take(&mut self.points);
-        let mut tmp = Stroke {
-            id: self.id,
-            page: self.page,
-            color_argb: self.color_argb,
-            base_width: self.base_width,
-            opacity: self.opacity,
-            start_time_ms: self.start_time_ms,
-            points: pts,
-            bounds: self.bounds,
-            deleted: self.deleted,
-        };
-        for i in 0..tmp.points.len() {
-            let hw = tmp.points.width_at(i) * 0.5;
-            tmp.expand_bounds(tmp.points.x[i], tmp.points.y[i], hw);
+        let mut minx = f32::INFINITY;
+        let mut miny = f32::INFINITY;
+        let mut maxx = f32::NEG_INFINITY;
+        let mut maxy = f32::NEG_INFINITY;
+        let mut max_width = 0.0f32;
+        for i in 0..self.points.len() {
+            let w = self.points.width_at(i);
+            if w > max_width {
+                max_width = w;
+            }
+            let hw = w * 0.5;
+            let (x, y) = (self.points.x[i], self.points.y[i]);
+            if x - hw < minx {
+                minx = x - hw;
+            }
+            if y - hw < miny {
+                miny = y - hw;
+            }
+            if x + hw > maxx {
+                maxx = x + hw;
+            }
+            if y + hw > maxy {
+                maxy = y + hw;
+            }
         }
-        self.bounds = tmp.bounds;
-        self.points = tmp.points;
+        self.bounds = (minx, miny, maxx, maxy);
+        self.max_width = max_width;
     }
 }
 
@@ -306,6 +317,9 @@ impl InkDocument {
             stroke.points.width.push(w);
             stroke.points.t_ms.push(t);
             stroke.expand_bounds(x, y, w * 0.5);
+            if w > stroke.max_width {
+                stroke.max_width = w;
+            }
             last_x = Some(x);
             last_y = Some(y);
             last_t = t;
@@ -440,13 +454,7 @@ impl InkDocument {
                 // Tolerance includes half the stroke width sampled near the
                 // closest approach: approximate with max width, which is
                 // conservative (eraser feels slightly generous, like Pencil).
-                let hw = s
-                    .points
-                    .width
-                    .iter()
-                    .copied()
-                    .fold(0.0f32, f32::max)
-                    * 0.5;
+                let hw = s.max_width * 0.5;
                 if d <= r + hw {
                     removed.push(id);
                 }

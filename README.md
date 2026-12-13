@@ -50,9 +50,14 @@ what must be Apple-native (PDF rendering, gestures, file UI).
 
 * Open PDFs from Files (imported copies + notes persist in a small library)
 * Continuous vertical reading, pinch zoom (0.4×–6×), fit-width
-* **Apple Pencil drawing** with pressure-sensitive variable widths;
-  finger scrolling in Navigate mode, optional finger drawing toggle
-* Tools: Navigate / Pen (colour + width) / Eraser, undo, redo, clear page
+* **Apple Pencil drawing** with pressure- and tilt-sensitive variable
+  widths. Pencil and finger are recognised simultaneously: the pencil
+  writes in Pen mode while a finger scrolls — no mode switching needed
+  (optional finger-drawing toggle swaps the finger's role to writing)
+* Tools: Navigate / Pen (colour + width + opacity) / Eraser, undo, redo,
+  clear page. Double-tap the pencil to toggle pen/eraser
+* Pencil settings (colour, width, opacity, tool, finger toggle) are
+  remembered across launches
 * Autosaved notes per document (reopen a PDF and your ink is there)
 * **Export PDF with notes**: flattened, self-contained PDF (original
   annotations repainted too), shareable via the iOS share sheet

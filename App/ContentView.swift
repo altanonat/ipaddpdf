@@ -71,14 +71,21 @@ struct ContentView: View {
                     .labelsHidden()
 
                 Slider(value: $coordinator.penWidth, in: 0.8...10.0)
-                    .frame(width: 110)
+                    .frame(width: 100)
                     .disabled(coordinator.tool != .pen)
+                    .accessibilityLabel("Pen width")
+
+                Slider(value: $coordinator.penOpacity, in: 0.15...1.0)
+                    .frame(width: 80)
+                    .disabled(coordinator.tool != .pen)
+                    .accessibilityLabel("Pen opacity")
 
                 Toggle(isOn: $coordinator.allowFingerDrawing) {
                     Image(systemName: "hand.draw")
                 }
                 .toggleStyle(.button)
-                .help("Draw with finger (otherwise only Apple Pencil draws)")
+                .help("Draw with finger (when off: finger scrolls, pencil draws)")
+                .accessibilityLabel("Draw with finger")
             }
         }
         ToolbarItemGroup(placement: .topBarTrailing) {

@@ -117,13 +117,17 @@ final class FastReaderScrollView: UIScrollView {
     }
 
     func applyTool(_ tool: InkTool) {
-        // In Pen/Eraser mode the canvas owns single touches; only the pan
-        // gesture is disabled, so pinch-to-zoom keeps working (the zoom
-        // gesture is a separate recogniser). In Navigate mode the canvas
-        // is inert and the scroll view pans.
-        panGestureRecognizer.isEnabled = (tool == .navigate)
+        // Pencil and finger are handled simultaneously, by touch type:
+        // the scroll view's pan gesture always stays enabled so a finger
+        // can scroll at any time, and every ink canvas always receives
+        // touches so the pencil can draw/erase (per the selected tool).
+        // While an actual ink stroke is in flight the canvas temporarily
+        // disables the pan recogniser (see InkCanvasView) so the page
+        // doesn't scroll out from under the pen; finger drawing (when
+        // enabled in Settings) locks it the same way.
+        panGestureRecognizer.isEnabled = true
         for pv in pageViews.values {
-            pv.inkCanvas.isUserInteractionEnabled = (tool != .navigate)
+            pv.inkCanvas.isUserInteractionEnabled = true
         }
     }
 
@@ -256,7 +260,7 @@ final class FastReaderScrollView: UIScrollView {
         let bucket = scaleBucket
         for idx in range {
             let pv = ensurePageView(idx)
-            pv.inkCanvas.isUserInteractionEnabled = (coordinator?.tool ?? .pen) != .navigate
+            pv.inkCanvas.isUserInteractionEnabled = true
             if forceRender || pv.imageView.image == nil || pv.renderedBucket != bucket {
                 requestRender(idx, into: pv)
             }
@@ -381,6 +385,12 @@ final class InkCanvasView: UIView {
     private var strokeStartTimestamp: TimeInterval = 0
     private var lastCommittedPoint: CGPoint = .zero
     private var displayContentsScale: CGFloat = UIScreen.main.scale
+    /// Midpoint-quadratic smoothing state for the live layer.
+    private var curveLastPoint: CGPoint?
+    private var curveLastMidpoint: CGPoint?
+    /// True while this canvas has temporarily disabled the reader's pan
+    /// recogniser for the duration of an ink stroke.
+    private var panLocked = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -389,6 +399,12 @@ final class InkCanvasView: UIView {
         layer.contentsScale = displayContentsScale
         // Strokes must not be clipped by the canvas' own bounds rounding.
         clipsToBounds = false
+        // Crosshair cursor for Pencil hover (M2 iPad Pro) and pointer.
+        cursor = .crosshair
+        // Double-tap (Pencil 2) toggles pen/eraser — see delegate below.
+        let pencilInteraction = UIPencilInteraction()
+        pencilInteraction.delegate = self
+        addInteraction(pencilInteraction)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -430,18 +446,20 @@ final class InkCanvasView: UIView {
 
         if coordinator.tool == .eraser {
             activeTouch = touch
+            lockPan()
             erase(at: loc)
             return
         }
         guard coordinator.tool == .pen else { return }
 
         let color = UIColor(coordinator.inkColor)
+        let opacity = Float(min(1.0, max(0.05, coordinator.penOpacity)))
         let startMs = UInt64(max(0, touch.timestamp * 1000))
         let id = coordinator.ink.beginStroke(
             page: UInt32(pageIndex),
             colorARGB: color.argbValue,
             baseWidth: Float(coordinator.penWidth),
-            opacity: 1.0,
+            opacity: opacity,
             startTimeMs: startMs
         )
         guard id != 0 else { return }
@@ -449,17 +467,20 @@ final class InkCanvasView: UIView {
         activeTouch = touch
         strokeStartTimestamp = touch.timestamp
         lastCommittedPoint = loc
+        lockPan()
 
         sendSamples([(touch, loc)], strokeID: id)
 
-        let live = makeStrokeLayer(color: color.withAlphaComponent(0.9), lineWidth: CGFloat(coordinator.penWidth))
+        let live = makeStrokeLayer(color: color.withAlphaComponent(CGFloat(coordinator.penOpacity) * 0.9), lineWidth: CGFloat(coordinator.penWidth))
         livePath = CGMutablePath()
         livePath.move(to: loc)
+        curveLastPoint = loc
+        curveLastMidpoint = nil
         live.path = livePath.copy(using: nil)
         layer.addSublayer(live)
         liveLayer = live
 
-        let preview = makeStrokeLayer(color: color.withAlphaComponent(0.45), lineWidth: CGFloat(coordinator.penWidth))
+        let preview = makeStrokeLayer(color: color.withAlphaComponent(CGFloat(coordinator.penOpacity) * 0.45), lineWidth: CGFloat(coordinator.penWidth))
         preview.isHidden = true
         layer.addSublayer(preview)
         predictedLayer = preview
@@ -485,8 +506,20 @@ final class InkCanvasView: UIView {
             samples.append((touch, loc))
         }
         sendSamples(samples, strokeID: activeStrokeID)
+        // Midpoint-quadratic smoothing: curve through the midpoint of each
+        // segment pair with the sample as control point. Visually smooth
+        // live ink at zero extra cost (one quad per sample, same as lines).
         for (_, p) in samples {
-            livePath.addLine(to: p)
+            if let last = curveLastPoint {
+                let mid = CGPoint(x: (last.x + p.x) / 2, y: (last.y + p.y) / 2)
+                if curveLastMidpoint != nil {
+                    livePath.addQuadCurve(to: mid, control: last)
+                }
+                curveLastMidpoint = mid
+            } else {
+                livePath.move(to: p)
+            }
+            curveLastPoint = p
             lastCommittedPoint = p
         }
         liveLayer?.path = livePath.copy(using: nil)
@@ -556,11 +589,26 @@ final class InkCanvasView: UIView {
     }
 
     private func clearLiveState() {
+        if panLocked {
+            coordinator?.readerView?.panGestureRecognizer.isEnabled = true
+            panLocked = false
+        }
         activeTouch = nil
         activeStrokeID = 0
         liveLayer = nil
         predictedLayer = nil
         livePath = CGMutablePath()
+        curveLastPoint = nil
+        curveLastMidpoint = nil
+    }
+
+    /// Temporarily stop the reader from pan-scrolling while ink is flowing.
+    /// Finger touches that are *not* drawing never lock the pan, so finger
+    /// scrolling works even in Pen mode.
+    private func lockPan() {
+        guard !panLocked else { return }
+        coordinator?.readerView?.panGestureRecognizer.isEnabled = false
+        panLocked = true
     }
 
     // MARK: Helpers
@@ -576,10 +624,17 @@ final class InkCanvasView: UIView {
     }
 
     private func touchPressure(_ touch: UITouch) -> Float {
+        var pressure: Float = 0.5
         if touch.maximumPossibleForce > 0, touch.force > 0 {
-            return Float(min(1.0, touch.force / touch.maximumPossibleForce))
+            pressure = Float(min(1.0, touch.force / touch.maximumPossibleForce))
         }
-        return 0.5
+        // Tilt shading: a more tilted pencil lays down a wider, heavier
+        // line (altitude is π/2 when held vertically, →0 when flat).
+        if touch.type == .pencil {
+            let flatness = min(1.0, max(0.0, (Float.pi / 2 - touch.altitude) / (Float.pi / 2)))
+            pressure *= 1.0 + flatness * 0.35
+        }
+        return min(1.0, pressure)
     }
 
     private func sendSamples(_ samples: [(UITouch, CGPoint)], strokeID: UInt64) {
@@ -690,5 +745,16 @@ final class InkCanvasView: UIView {
             path.addEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
         }
         return path
+    }
+}
+
+// MARK: - Apple Pencil hardware gestures
+
+extension InkCanvasView: UIPencilInteractionDelegate {
+    /// Double-tap the pencil (Pencil 2) toggles between pen and eraser,
+    /// matching the behaviour of Notes/GoodNotes-style apps.
+    func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
+        guard let coordinator else { return }
+        coordinator.tool = coordinator.tool == .eraser ? .pen : .eraser
     }
 }

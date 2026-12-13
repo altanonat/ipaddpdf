@@ -162,6 +162,7 @@ impl InkDocument {
                 return Err(StorageError::InvalidData("non-finite point"));
             }
             max_id = max_id.max(id);
+            let max_width = width.iter().copied().fold(0.0f32, f32::max);
             doc.insert_loaded(Stroke {
                 id,
                 page,
@@ -177,6 +178,7 @@ impl InkDocument {
                     t_ms,
                 },
                 bounds,
+                max_width,
                 deleted: false,
             });
         }
