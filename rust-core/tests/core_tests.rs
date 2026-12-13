@@ -223,16 +223,87 @@ fn light_pressure_stays_visible() {
     let mut doc = InkDocument::new();
     let id = doc.begin_stroke(0, 0xFF000000, 4.0, 1.0, 0);
     let xs: Vec<f32> = (0..50).map(|i| i as f32 * 3.0).collect();
-    let ys: Vec<f32> = vec![20.0; 50];
+    // Gentle curve so RDP keeps interior points (a straight line collapses
+    // to its two tapered endpoints).
+    let ys: Vec<f32> = (0..50).map(|i| 20.0 + (i as f32 * 0.15).sin() * 4.0).collect();
     let ps: Vec<f32> = vec![0.05; 50];
     let ts: Vec<u32> = (0..50).map(|i| i as u32 * 8).collect();
     doc.extend_stroke(id, &xs, &ys, &ps, &ts).unwrap();
     doc.finalize_stroke(id, 0.5).unwrap();
     let s = doc.get(id).unwrap();
     assert!(!s.points.width.is_empty());
+    // Middle samples (ends are intentionally tapered on pen-down/up).
+    let len = s.points.width.len();
+    let mid = if len > 6 {
+        &s.points.width[2..len - 2]
+    } else if len > 2 {
+        &s.points.width[1..len - 1]
+    } else {
+        &s.points.width[..]
+    };
     assert!(
-        s.points.width.iter().all(|w| *w >= 4.0 * 0.18),
+        mid.iter().all(|w| *w >= 4.0 * 0.18),
         "light-pressure widths too thin: {:?}",
-        &s.points.width[..s.points.width.len().min(5)]
+        &mid[..mid.len().min(5)]
     );
+}
+
+#[test]
+fn sharp_corner_survives_smoothing() {
+    // Right-angle corner at (100, 0): smoothing must not cut it away the
+    // way Chaikin corner-cutting would.
+    let mut doc = InkDocument::new();
+    let id = doc.begin_stroke(0, 0xFF000000, 3.0, 1.0, 0);
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    let mut ts = Vec::new();
+    for i in 0..40 {
+        xs.push(i as f32 * 3.0);
+        ys.push(0.0);
+        ts.push(i as u32 * 8);
+    }
+    for i in 1..40 {
+        xs.push(117.0);
+        ys.push(i as f32 * 3.0);
+        ts.push((39 + i) as u32 * 8);
+    }
+    let ps = vec![0.6; xs.len()];
+    doc.extend_stroke(id, &xs, &ys, &ps, &ts).unwrap();
+    doc.finalize_stroke(id, 0.5).unwrap();
+    let s = doc.get(id).unwrap();
+    let corner_dist = s
+        .points
+        .x
+        .iter()
+        .zip(&s.points.y)
+        .map(|(x, y)| ((x - 117.0).powi(2) + y.powi(2)).sqrt())
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        corner_dist < 4.0,
+        "corner was smoothed away (closest point {corner_dist} pt from corner), points: {:?}",
+        &s.points.x[..s.points.x.len().min(8)]
+    );
+}
+
+#[test]
+fn jitter_on_straight_line_is_reduced() {
+    // Straight horizontal stroke with ±2 pt alternating jitter: after
+    // finalize the deviation from y=20 must be well under the raw 2 pt.
+    let mut doc = InkDocument::new();
+    let id = doc.begin_stroke(0, 0xFF000000, 3.0, 1.0, 0);
+    let n = 120;
+    let xs: Vec<f32> = (0..n).map(|i| i as f32 * 2.0).collect();
+    let ys: Vec<f32> = (0..n).map(|i| 20.0 + if i % 2 == 0 { 2.0 } else { -2.0 }).collect();
+    let ps: Vec<f32> = vec![0.6; n];
+    let ts: Vec<u32> = (0..n).map(|i| i as u32 * 6).collect();
+    doc.extend_stroke(id, &xs, &ys, &ps, &ts).unwrap();
+    doc.finalize_stroke(id, 0.5).unwrap();
+    let s = doc.get(id).unwrap();
+    // Interior only: endpoints are preserved exactly by design.
+    let interior = if s.points.y.len() > 2 { &s.points.y[1..s.points.y.len() - 1] } else { &s.points.y[..] };
+    let max_dev = interior
+        .iter()
+        .map(|y| (y - 20.0).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_dev < 1.0, "jitter not reduced: max deviation {max_dev}");
 }

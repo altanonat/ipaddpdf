@@ -344,10 +344,10 @@ impl InkDocument {
         if stroke.deleted {
             return Some(0);
         }
-        // Chaikin-smooth only substantial strokes. Small strokes (dots,
+        // Smooth only substantial strokes. Small strokes (dots,
         // letterforms, short ticks) keep their exact shape — smoothing
         // them visibly shrinks corners and loops and feels unresponsive.
-        if stroke.points.len() >= 20 {
+        if stroke.points.len() >= 12 {
             let (mut minx, mut miny) = (f32::INFINITY, f32::INFINITY);
             let (mut maxx, mut maxy) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
             for i in 0..stroke.points.len() {
@@ -357,7 +357,7 @@ impl InkDocument {
                 if x > maxx { maxx = x; }
                 if y > maxy { maxy = y; }
             }
-            if maxx - minx >= 80.0 || maxy - miny >= 80.0 {
+            if maxx - minx >= 40.0 || maxy - miny >= 40.0 {
                 smooth_points(&mut stroke.points);
             }
         }
@@ -645,17 +645,149 @@ fn width_from_pressure_velocity(base: f32, pressure: f32, velocity_pt_per_sec: f
     (base * pressure_factor * speed_factor).clamp(base * 0.2, base * 1.7).max(0.35)
 }
 
+/// Corner-preserving smoothing, the way production ink engines (OneNote
+/// et al.) treat a finished stroke:
+///
+/// 1. Gaussian (binomial) blur over x/y/pressure in the sample domain —
+///    zero-phase, so no lag/shrinkage of the whole shape.
+/// 2. Blend back toward the original point at sharp corners, where blur
+///    would visibly round intent (letter corners, box corners).
+/// 3. Resample by arc length so simplification/width behaviour is
+///    uniform along the stroke regardless of writing speed.
+///
+/// Chaikin corner-cutting was replaced: it systematically shrinks every
+/// corner and loop by construction.
 fn smooth_points(pts: &mut StrokePoints) {
-    // One Chaikin pass over every channel; timestamps interpolated linearly.
-    let t_f32: Vec<f32> = pts.t_ms.iter().map(|&v| v as f32).collect();
-    pts.x = geometry::chaikin_values(&pts.x);
-    pts.y = geometry::chaikin_values(&pts.y);
-    pts.pressure = geometry::chaikin_values(&pts.pressure);
-    let t_smooth = geometry::chaikin_values(&t_f32);
-    pts.t_ms = t_smooth.iter().map(|&v| v.max(0.0) as u32).collect();
-    // Widths are recomputed from scratch after smoothing.
-    pts.width.clear();
-    pts.width.resize(pts.x.len(), 0.0);
+    // Blur in the sample (time) domain first — that is where sensor
+    // jitter lives, and samples arrive at a roughly uniform rate.
+    // (Resampling by arc length *before* blurring aliases jitter peaks.)
+    let orig = pts.clone();
+    let n = orig.len();
+    if n < 3 {
+        pts.width.clear();
+        pts.width.resize(n, 0.0);
+        return;
+    }
+    let smooth_x = binomial_blur(&orig.x);
+    let smooth_y = binomial_blur(&orig.y);
+    let smooth_p = binomial_blur(&orig.pressure);
+    let mut smoothed = orig.clone();
+    for i in 0..n {
+        // Turn angle at point i (0 = straight, π = reversal), measured on
+        // the *blurred* path: on raw points, jitter spikes look exactly
+        // like corners and would be preserved by mistake.
+        let corner = if i == 0 || i + 1 == n {
+            0.0
+        } else {
+            let ax = smooth_x[i] - smooth_x[i - 1];
+            let ay = smooth_y[i] - smooth_y[i - 1];
+            let bx = smooth_x[i + 1] - smooth_x[i];
+            let by = smooth_y[i + 1] - smooth_y[i];
+            let la = (ax * ax + ay * ay).sqrt();
+            let lb = (bx * bx + by * by).sqrt();
+            if la < 1e-6 || lb < 1e-6 {
+                0.0
+            } else {
+                let cos = ((ax * bx + ay * by) / (la * lb)).clamp(-1.0, 1.0);
+                let angle = cos.acos(); // 0 straight → π hairpin
+                ((angle - 0.6) / (1.57 - 0.6)).clamp(0.0, 1.0)
+            }
+        };
+        // Keep up to 75% of the original at a sharp corner.
+        let keep = corner * 0.75;
+        smoothed.x[i] = orig.x[i] * keep + smooth_x[i] * (1.0 - keep);
+        smoothed.y[i] = orig.y[i] * keep + smooth_y[i] * (1.0 - keep);
+        smoothed.pressure[i] = orig.pressure[i] * keep + smooth_p[i] * (1.0 - keep);
+    }
+    // Endpoints are intent: restore exactly.
+    smoothed.x[0] = orig.x[0];
+    smoothed.y[0] = orig.y[0];
+    smoothed.x[n - 1] = orig.x[n - 1];
+    smoothed.y[n - 1] = orig.y[n - 1];
+    // Finally resample by arc length for uniform spacing downstream
+    // (simplification and width computation behave speed-independently).
+    *pts = resample_points(&smoothed);
+}
+
+/// Resample a stroke at uniform arc-length spacing (interpolating every
+/// channel). Spacing is clamped to 0.8–4 pt and the output is capped at
+/// ~2× the input count so very fast strokes don't explode in size.
+fn resample_points(pts: &StrokePoints) -> StrokePoints {
+    let n = pts.len();
+    if n < 2 {
+        return pts.clone();
+    }
+    let mut cum = vec![0.0f32; n];
+    for i in 1..n {
+        let dx = pts.x[i] - pts.x[i - 1];
+        let dy = pts.y[i] - pts.y[i - 1];
+        cum[i] = cum[i - 1] + (dx * dx + dy * dy).sqrt();
+    }
+    let total = cum[n - 1];
+    if total <= 1e-6 {
+        return pts.clone();
+    }
+    let avg = total / (n - 1) as f32;
+    let mut ds = avg.clamp(0.8, 4.0);
+    let max_count = (2 * n).max(16) as f32;
+    if total / ds > max_count {
+        ds = total / max_count;
+    }
+    let mut positions: Vec<f32> = Vec::new();
+    let mut d = 0.0f32;
+    while d < total {
+        positions.push(d);
+        d += ds;
+    }
+    positions.push(total);
+
+    let mut out = StrokePoints::new();
+    out.x.reserve(positions.len());
+    out.y.reserve(positions.len());
+    out.pressure.reserve(positions.len());
+    out.t_ms.reserve(positions.len());
+    let mut seg = 0usize;
+    for pos in positions {
+        while seg + 1 < n && cum[seg + 1] < pos {
+            seg += 1;
+        }
+        if seg + 1 >= n {
+            out.x.push(pts.x[n - 1]);
+            out.y.push(pts.y[n - 1]);
+            out.pressure.push(pts.pressure[n - 1]);
+            out.t_ms.push(pts.t_ms[n - 1]);
+            continue;
+        }
+        let seg_len = cum[seg + 1] - cum[seg];
+        let t = if seg_len > 1e-9 { (pos - cum[seg]) / seg_len } else { 0.0 };
+        let lerp = |a: f32, b: f32| a + (b - a) * t;
+        out.x.push(lerp(pts.x[seg], pts.x[seg + 1]));
+        out.y.push(lerp(pts.y[seg], pts.y[seg + 1]));
+        out.pressure.push(lerp(pts.pressure[seg], pts.pressure[seg + 1]));
+        let t_ms = lerp(pts.t_ms[seg] as f32, pts.t_ms[seg + 1] as f32);
+        out.t_ms.push(t_ms.max(0.0) as u32);
+    }
+    out.width.resize(out.len(), 0.0);
+    out
+}
+
+/// One binomial-kernel blur pass ([1,4,6,4,1]/16, edge-clamped).
+fn binomial_blur(values: &[f32]) -> Vec<f32> {
+    let n = values.len();
+    if n < 3 {
+        return values.to_vec();
+    }
+    const K: [f32; 5] = [1.0, 4.0, 6.0, 4.0, 1.0];
+    let mut out = vec![0.0f32; n];
+    for (i, out_i) in out.iter_mut().enumerate() {
+        let mut acc = 0.0f32;
+        for (j, w) in K.iter().enumerate() {
+            let idx = (i as i32 + j as i32 - 2).clamp(0, n as i32 - 1) as usize;
+            acc += values[idx] * w;
+        }
+        *out_i = acc / 16.0;
+    }
+    out
 }
 
 fn simplify_points(stroke: &mut Stroke, epsilon: f32) {
@@ -702,13 +834,25 @@ fn recompute_widths(stroke: &mut Stroke) {
         };
         widths.push(width_from_pressure_velocity(base, stroke.points.pressure[i], velocity));
     }
-    // One moving-average pass (window 3) for a smooth taper.
+    // Two binomial [1,2,1] passes for a smooth width profile (pressure
+    // samples are noisy at 240 Hz; box averaging leaves visible steps).
     if n >= 3 {
-        let src = widths.clone();
-        for i in 0..n {
-            let lo = i.saturating_sub(1);
-            let hi = (i + 1).min(n - 1);
-            widths[i] = (src[lo] + src[i] + src[hi]) / 3.0;
+        for _ in 0..2 {
+            let src = widths.clone();
+            for i in 0..n {
+                let lo = i.saturating_sub(1);
+                let hi = (i + 1).min(n - 1);
+                widths[i] = (src[lo] + 2.0 * src[i] + src[hi]) / 4.0;
+            }
+        }
+    }
+    // Tapered ends (pen-down / pen-up feel): ramp the first/last samples
+    // like a brush touching down, on strokes long enough to show it.
+    if n > 6 {
+        for (i, w) in widths.iter_mut().enumerate() {
+            let edge = i.min(n - 1 - i) as f32;
+            let ramp = (0.45 + edge * 0.16).min(1.0);
+            *w *= ramp;
         }
     }
     stroke.points.width = widths;

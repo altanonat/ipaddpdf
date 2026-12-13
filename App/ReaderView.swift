@@ -478,18 +478,19 @@ final class InkCanvasView: UIView {
     /// touch event, which is where the previous live layer lost frames.
     private enum LiveSegment {
         case dot(center: CGPoint, width: CGFloat)
-        case quad(from: CGPoint, control: CGPoint, to: CGPoint, width: CGFloat)
+        /// Filled trapezoid between successive ribbon edge points
+        /// ([left0, right0, right1, left1]) — adjacent segments share an
+        /// edge, so width changes interpolate smoothly with no beading.
+        case ribbon(points: [CGPoint])
 
         var bounds: CGRect {
             switch self {
             case .dot(let center, let width):
                 return CGRect(x: center.x - width / 2, y: center.y - width / 2, width: width, height: width)
-            case .quad(let from, let control, let to, let width):
-                let minX = min(from.x, min(control.x, to.x)) - width / 2
-                let minY = min(from.y, min(control.y, to.y)) - width / 2
-                let maxX = max(from.x, max(control.x, to.x)) + width / 2
-                let maxY = max(from.y, max(control.y, to.y)) + width / 2
-                return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+            case .ribbon(let points):
+                var rect = CGRect.null
+                for p in points { rect = rect.union(CGRect(x: p.x, y: p.y, width: 0, height: 0)) }
+                return rect
             }
         }
     }
@@ -503,9 +504,18 @@ final class InkCanvasView: UIView {
     private var strokeStartTimestamp: TimeInterval = 0
     private var lastCommittedPoint: CGPoint = .zero
     private var displayContentsScale: CGFloat = UIScreen.main.scale
-    /// Midpoint-quadratic smoothing state for the live layer.
-    private var curveLastPoint: CGPoint?
-    private var curveLastMidpoint: CGPoint?
+    /// Ribbon state for incremental live rendering.
+    private var ribbonLastPoint: CGPoint?
+    private var ribbonLastLeft: CGPoint?
+    private var ribbonLastRight: CGPoint?
+    private var ribbonLastWidth: CGFloat = 0
+    private var smoothedLiveWidth: CGFloat?
+    private var liveSampleCount = 0
+    /// Reused FFI send buffers (no per-event allocations on the hot path).
+    private var reuseXs: [Float] = []
+    private var reuseYs: [Float] = []
+    private var reusePs: [Float] = []
+    private var reuseTs: [UInt32] = []
     /// True while this canvas has temporarily disabled the reader's pan
     /// recogniser for the duration of an ink stroke.
     private var panLocked = false
@@ -566,14 +576,17 @@ final class InkCanvasView: UIView {
                 context.setFillColor(liveColor.cgColor)
                 let r = width / 2
                 context.fillEllipse(in: CGRect(x: center.x - r, y: center.y - r, width: width, height: width))
-            case .quad(let from, let control, let to, let width):
+            case .ribbon(let points):
+                guard points.count == 4 else { return }
                 let path = CGMutablePath()
-                path.move(to: from)
-                path.addQuadCurve(to: to, control: control)
+                path.move(to: points[0])
+                path.addLine(to: points[1])
+                path.addLine(to: points[2])
+                path.addLine(to: points[3])
+                path.closeSubpath()
                 context.addPath(path)
-                context.setStrokeColor(liveColor.cgColor)
-                context.setLineWidth(width)
-                context.strokePath()
+                context.setFillColor(liveColor.cgColor)
+                context.fillPath()
             }
         }
     }
@@ -614,13 +627,19 @@ final class InkCanvasView: UIView {
 
         liveColor = color.withAlphaComponent(CGFloat(coordinator.penOpacity) * 0.92)
         liveBaseWidth = CGFloat(coordinator.penWidth)
-        let startWidth = liveWidth(for: touch)
+        smoothedLiveWidth = nil
+        liveSampleCount = 0
+        let startWidth = nextLiveWidth(for: touch)
         liveSegments = [.dot(center: loc, width: startWidth)]
-        curveLastPoint = loc
-        curveLastMidpoint = nil
+        ribbonLastPoint = loc
+        ribbonLastLeft = nil
+        ribbonLastRight = nil
+        ribbonLastWidth = startWidth
         setNeedsDisplay(liveSegments[0].bounds.insetBy(dx: -2, dy: -2))
 
         let preview = makeStrokeLayer(color: color.withAlphaComponent(CGFloat(coordinator.penOpacity) * 0.45), lineWidth: CGFloat(coordinator.penWidth))
+        preview.fillColor = preview.strokeColor
+        preview.strokeColor = nil
         preview.isHidden = true
         layer.addSublayer(preview)
         predictedLayer = preview
@@ -646,26 +665,37 @@ final class InkCanvasView: UIView {
             samples.append((touch, loc))
         }
         sendSamples(samples, strokeID: activeStrokeID)
-        // Midpoint-quadratic segments, appended incrementally and painted
-        // via dirty-rect draws (see draw(_:)). Width follows each sample's
-        // pressure so light/heavy strokes are visible *while* writing.
+        // Ribbon segments, appended incrementally and painted via
+        // dirty-rect draws (see draw(_:)). Width is low-pass filtered so
+        // pressure noise at 240 Hz doesn't make the edge lumpy, and each
+        // trapezoid interpolates width between its two endpoints.
         var dirty: CGRect = .null
         for (sampleTouch, p) in samples {
-            let w = liveWidth(for: sampleTouch)
-            if let last = curveLastPoint {
-                let mid = CGPoint(x: (last.x + p.x) / 2, y: (last.y + p.y) / 2)
-                if let lastMid = curveLastMidpoint {
-                    let segment = LiveSegment.quad(from: lastMid, control: last, to: mid, width: w)
+            let w = nextLiveWidth(for: sampleTouch)
+            if let last = ribbonLastPoint {
+                let dx = p.x - last.x
+                let dy = p.y - last.y
+                let len = (dx * dx + dy * dy).squareRoot()
+                if len > 1e-4 {
+                    let nx = -dy / len
+                    let ny = dx / len
+                    let leftLast = ribbonLastLeft ?? CGPoint(x: last.x + nx * ribbonLastWidth / 2, y: last.y + ny * ribbonLastWidth / 2)
+                    let rightLast = ribbonLastRight ?? CGPoint(x: last.x - nx * ribbonLastWidth / 2, y: last.y - ny * ribbonLastWidth / 2)
+                    let leftP = CGPoint(x: p.x + nx * w / 2, y: p.y + ny * w / 2)
+                    let rightP = CGPoint(x: p.x - nx * w / 2, y: p.y - ny * w / 2)
+                    let segment = LiveSegment.ribbon(points: [leftLast, rightLast, rightP, leftP])
                     liveSegments.append(segment)
                     dirty = dirty.union(segment.bounds)
+                    ribbonLastLeft = leftP
+                    ribbonLastRight = rightP
                 }
-                curveLastMidpoint = mid
             } else {
                 let segment = LiveSegment.dot(center: p, width: w)
                 liveSegments.append(segment)
                 dirty = dirty.union(segment.bounds)
             }
-            curveLastPoint = p
+            ribbonLastPoint = p
+            ribbonLastWidth = w
             lastCommittedPoint = p
         }
         if !dirty.isNull {
@@ -678,15 +708,11 @@ final class InkCanvasView: UIView {
         // The preview layer is framed to the tail's tiny bounding box, so
         // re-rasterising it each event is cheap.
         if let predicted = event?.predictedTouches(for: touch), !predicted.isEmpty {
-            let path = CGMutablePath()
-            path.move(to: lastCommittedPoint)
+            var points: [(CGPoint, CGFloat)] = [(lastCommittedPoint, smoothedLiveWidth ?? pressureWidth(for: touch))]
             for t in predicted {
-                path.addLine(to: t.location(in: self))
+                points.append((t.location(in: self), pressureWidth(for: t)))
             }
-            if let lastPredicted = predicted.last {
-                predictedLayer?.lineWidth = liveWidth(for: lastPredicted)
-            }
-            updatePredictedLayer(path: path)
+            updatePredictedLayer(path: ribbonPath(points: points))
         } else {
             predictedLayer?.isHidden = true
         }
@@ -742,8 +768,12 @@ final class InkCanvasView: UIView {
             liveSegments.removeAll()
             if !rect.isNull { setNeedsDisplay(rect.insetBy(dx: -2, dy: -2)) }
         }
-        curveLastPoint = nil
-        curveLastMidpoint = nil
+        ribbonLastPoint = nil
+        ribbonLastLeft = nil
+        ribbonLastRight = nil
+        ribbonLastWidth = 0
+        smoothedLiveWidth = nil
+        liveSampleCount = 0
     }
 
     /// Temporarily stop the reader from pan-scrolling while ink is flowing.
@@ -781,13 +811,63 @@ final class InkCanvasView: UIView {
         return min(1.0, pressure)
     }
 
-    /// Live width from instantaneous pressure (mirrors the Rust final
-    /// width model closely enough that pen-up doesn't visibly change the
-    /// stroke, while light/heavy pressure shows immediately).
-    private func liveWidth(for touch: UITouch) -> CGFloat {
+    /// Instantaneous width from pressure (mirrors the Rust final width
+    /// model closely enough that pen-up doesn't visibly change the stroke).
+    private func pressureWidth(for touch: UITouch) -> CGFloat {
         let p = CGFloat(touchPressure(touch))
-        let w = liveBaseWidth * (0.30 + 0.95 * p)
-        return min(liveBaseWidth * 1.7, max(liveBaseWidth * 0.18, w))
+        let w = liveBaseWidth * (0.35 + 0.85 * pow(p, 0.7))
+        return min(liveBaseWidth * 1.7, max(liveBaseWidth * 0.2, w))
+    }
+
+    /// Low-pass-filtered live width with a short pen-down taper. Raw
+    /// 240 Hz pressure noise otherwise makes the ribbon edge lumpy.
+    private func nextLiveWidth(for touch: UITouch) -> CGFloat {
+        let target = pressureWidth(for: touch)
+        let smoothed = smoothedLiveWidth.map { $0 * 0.65 + target * 0.35 } ?? target
+        smoothedLiveWidth = smoothed
+        let ramp = min(1.0, 0.45 + CGFloat(liveSampleCount) * 0.16)
+        liveSampleCount += 1
+        return smoothed * ramp
+    }
+
+    /// Filled ribbon path through points with per-point widths (used for
+    /// the predicted tail preview).
+    private func ribbonPath(points: [(CGPoint, CGFloat)]) -> CGPath {
+        let path = CGMutablePath()
+        let n = points.count
+        guard n >= 2 else {
+            if let (center, width) = points.first {
+                let r = width / 2
+                path.addEllipse(in: CGRect(x: center.x - r, y: center.y - r, width: width, height: width))
+            }
+            return path
+        }
+        var left: [CGPoint] = []
+        var right: [CGPoint] = []
+        left.reserveCapacity(n)
+        right.reserveCapacity(n)
+        for i in 0..<n {
+            let prev = i > 0 ? points[i - 1].0 : points[i].0
+            let next = i < n - 1 ? points[i + 1].0 : points[i].0
+            var dx = next.x - prev.x
+            var dy = next.y - prev.y
+            let len = (dx * dx + dy * dy).squareRoot()
+            if len > 0 {
+                dx /= len
+                dy /= len
+            }
+            let nx = len > 0 ? -dy : 0.0
+            let ny = len > 0 ? dx : 1.0
+            let hw = points[i].1 / 2
+            let c = points[i].0
+            left.append(CGPoint(x: c.x + nx * hw, y: c.y + ny * hw))
+            right.append(CGPoint(x: c.x - nx * hw, y: c.y - ny * hw))
+        }
+        path.move(to: left[0])
+        for p in left.dropFirst() { path.addLine(to: p) }
+        for p in right.reversed() { path.addLine(to: p) }
+        path.closeSubpath()
+        return path
     }
 
     /// Frames the predicted-preview layer to just the predicted tail's
@@ -815,11 +895,22 @@ final class InkCanvasView: UIView {
 
     private func sendSamples(_ samples: [(UITouch, CGPoint)], strokeID: UInt64) {
         guard let coordinator, !samples.isEmpty else { return }
-        let xs = samples.map { Float($0.1.x) }
-        let ys = samples.map { Float($0.1.y) }
-        let ps = samples.map { touchPressure($0.0) }
-        let ts = samples.map { UInt32(max(0, ($0.0.timestamp - strokeStartTimestamp) * 1000)) }
-        coordinator.ink.extendStroke(id: strokeID, xs: xs, ys: ys, pressures: ps, tMs: ts)
+        // Reused buffers: no heap allocations on the touch hot path.
+        reuseXs.removeAll(keepingCapacity: true)
+        reuseYs.removeAll(keepingCapacity: true)
+        reusePs.removeAll(keepingCapacity: true)
+        reuseTs.removeAll(keepingCapacity: true)
+        reuseXs.reserveCapacity(samples.count)
+        reuseYs.reserveCapacity(samples.count)
+        reusePs.reserveCapacity(samples.count)
+        reuseTs.reserveCapacity(samples.count)
+        for (touch, p) in samples {
+            reuseXs.append(Float(p.x))
+            reuseYs.append(Float(p.y))
+            reusePs.append(touchPressure(touch))
+            reuseTs.append(UInt32(max(0, (touch.timestamp - strokeStartTimestamp) * 1000)))
+        }
+        coordinator.ink.extendStroke(id: strokeID, xs: reuseXs, ys: reuseYs, pressures: reusePs, tMs: reuseTs)
     }
 
     private func erase(at point: CGPoint) {
@@ -888,13 +979,17 @@ final class InkCanvasView: UIView {
             path.addEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
             return path
         }
+        // Densify via Catmull-Rom so offset edges are smooth curves rather
+        // than chords between sparse simplified points.
+        let dense = densifiedPoints(xs: xs, ys: ys, widths: widths)
+        let dn = dense.count
         var left: [CGPoint] = []
         var right: [CGPoint] = []
-        left.reserveCapacity(n)
-        right.reserveCapacity(n)
-        for i in 0..<n {
-            let prev = i > 0 ? CGPoint(x: CGFloat(xs[i - 1]), y: CGFloat(ys[i - 1])) : CGPoint(x: CGFloat(xs[i]), y: CGFloat(ys[i]))
-            let next = i < n - 1 ? CGPoint(x: CGFloat(xs[i + 1]), y: CGFloat(ys[i + 1])) : CGPoint(x: CGFloat(xs[i]), y: CGFloat(ys[i]))
+        left.reserveCapacity(dn)
+        right.reserveCapacity(dn)
+        for i in 0..<dn {
+            let prev = i > 0 ? dense[i - 1].point : dense[i].point
+            let next = i < dn - 1 ? dense[i + 1].point : dense[i].point
             var dx = next.x - prev.x
             var dy = next.y - prev.y
             let len = (dx * dx + dy * dy).squareRoot()
@@ -905,22 +1000,76 @@ final class InkCanvasView: UIView {
             // Normal (-dy, dx); fall back to vertical normal for a dot segment.
             let nx = len > 0 ? -dy : 0.0
             let ny = len > 0 ? dx : 1.0
-            let hw = CGFloat(widths[i]) / 2
-            let c = CGPoint(x: CGFloat(xs[i]), y: CGFloat(ys[i]))
+            let hw = dense[i].width / 2
+            let c = dense[i].point
             left.append(CGPoint(x: c.x + nx * hw, y: c.y + ny * hw))
             right.append(CGPoint(x: c.x - nx * hw, y: c.y - ny * hw))
         }
+        // Smooth offset curves: quadratic through edge midpoints with the
+        // edge points as controls (no faceted polygon corners).
         path.move(to: left[0])
-        for p in left.dropFirst() { path.addLine(to: p) }
-        for p in right.reversed() { path.addLine(to: p) }
+        if dn > 2 {
+            for i in 1..<(dn - 1) {
+                let mid = CGPoint(x: (left[i].x + left[i + 1].x) / 2, y: (left[i].y + left[i + 1].y) / 2)
+                path.addQuadCurve(to: mid, control: left[i])
+            }
+        }
+        path.addLine(to: left[dn - 1])
+        path.addLine(to: right[dn - 1])
+        if dn > 2 {
+            for i in stride(from: dn - 2, through: 1, by: -1) {
+                let mid = CGPoint(x: (right[i].x + right[i - 1].x) / 2, y: (right[i].y + right[i - 1].y) / 2)
+                path.addQuadCurve(to: mid, control: right[i])
+            }
+        }
+        path.addLine(to: right[0])
         path.closeSubpath()
         // Round caps.
-        for (i, radii) in [(0, widths[0]), (n - 1, widths[n - 1])] {
-            let r = CGFloat(radii) / 2
-            let c = CGPoint(x: CGFloat(xs[i]), y: CGFloat(ys[i]))
+        for entry in [dense[0], dense[dn - 1]] {
+            let r = entry.width / 2
+            let c = entry.point
             path.addEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
         }
         return path
+    }
+
+    /// Catmull-Rom densification of a stroke polyline: inserts interpolated
+    /// points at ≤2 pt spacing (widths lerped), so downstream offset curves
+    /// are smooth even where the simplified stroke has sparse samples.
+    static func densifiedPoints(xs: [Float], ys: [Float], widths: [Float]) -> [(point: CGPoint, width: CGFloat)] {
+        let n = min(xs.count, min(ys.count, widths.count))
+        guard n >= 2 else { return [] }
+        func pt(_ i: Int) -> CGPoint { CGPoint(x: CGFloat(xs[i]), y: CGFloat(ys[i])) }
+        var out: [(CGPoint, CGFloat)] = []
+        out.reserveCapacity(n * 2)
+        for i in 0..<(n - 1) {
+            let p0 = pt(max(0, i - 1))
+            let p1 = pt(i)
+            let p2 = pt(i + 1)
+            let p3 = pt(min(n - 1, i + 2))
+            let dist = (p2.x - p1.x) * (p2.x - p1.x) + (p2.y - p1.y) * (p2.y - p1.y)
+            let steps = min(16, max(1, Int(dist.squareRoot() / 2)))
+            let w1 = CGFloat(widths[i])
+            let w2 = CGFloat(widths[i + 1])
+            for s in 0..<steps {
+                let t = CGFloat(s) / CGFloat(steps)
+                out.append((catmullRom(p0, p1, p2, p3, t), w1 + (w2 - w1) * t))
+            }
+        }
+        out.append((pt(n - 1), CGFloat(widths[n - 1])))
+        return out
+    }
+
+    private static func catmullRom(_ p0: CGPoint, _ p1: CGPoint, _ p2: CGPoint, _ p3: CGPoint, _ t: CGFloat) -> CGPoint {
+        let t2 = t * t
+        let t3 = t2 * t
+        func comp(_ a: CGFloat, _ b: CGFloat, _ c: CGFloat, _ d: CGFloat) -> CGFloat {
+            0.5 * ((2 * b) + (-a + c) * t + (2 * a - 5 * b + 4 * c - d) * t2 + (-a + 3 * b - 3 * c + d) * t3)
+        }
+        return CGPoint(
+            x: comp(p0.x, p1.x, p2.x, p3.x),
+            y: comp(p0.y, p1.y, p2.y, p3.y)
+        )
     }
 }
 
