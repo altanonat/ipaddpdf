@@ -1402,8 +1402,10 @@ final class InkCanvasView: UIView {
         let dy = p1.y - p0.y
         let d = (dx * dx + dy * dy).squareRoot()
         if d > 1e-4 {
-            let nx = -dy / d
-            let ny = dx / d
+            // Match addEllipse's winding so the nonzero fill keeps the
+            // overlap between the segment and each round join solid.
+            let nx = dy / d
+            let ny = -dx / d
             path.move(to: CGPoint(x: p0.x + nx * r0, y: p0.y + ny * r0))
             path.addLine(to: CGPoint(x: p1.x + nx * r1, y: p1.y + ny * r1))
             path.addLine(to: CGPoint(x: p1.x - nx * r1, y: p1.y - ny * r1))
@@ -1735,8 +1737,9 @@ final class InkCanvasView: UIView {
                     ty = segDir[i].y
                 }
             }
-            let nx = -ty
-            let ny = tx
+            // Wind the ribbon in the same direction as its caps and corner circles.
+            let nx = ty
+            let ny = -tx
             let hw = dense[i].width * 0.5
             let c = dense[i].point
             left.append(CGPoint(x: c.x + nx * hw, y: c.y + ny * hw))
