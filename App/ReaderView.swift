@@ -76,7 +76,7 @@ final class FastReaderScrollView: UIScrollView {
     private let sideMargin: CGFloat = 24
 
     override init(frame: CGRect) {
-        super.init(frame)
+        super.init(frame: frame)
         delegate = self
         backgroundColor = .systemGray5
         minimumZoomScale = 0.4
@@ -294,9 +294,8 @@ final class FastReaderScrollView: UIScrollView {
         if longest > maxDim { renderScale *= maxDim / longest }
         let target = CGSize(width: max(1, (sizePt.width * renderScale).rounded()),
                             height: max(1, (sizePt.height * renderScale).rounded()))
-        let rotation = page.rotation
         renderQueue.async { [weak self] in
-            guard let image = page.thumbnail(with: target, rotation: rotation) else { return }
+            guard let image = page.thumbnail(of: target, for: .cropBox) else { return }
             self?.imageCache.setObject(image, forKey: key, cost: Int(target.width * target.height * 4))
             DispatchQueue.main.async { [weak self] in
                 guard let self, let current = self.pageViews[idx], current === pv,
@@ -384,7 +383,7 @@ final class InkCanvasView: UIView {
     private var displayContentsScale: CGFloat = UIScreen.main.scale
 
     override init(frame: CGRect) {
-        super.init(frame)
+        super.init(frame: frame)
         backgroundColor = .clear
         isMultipleTouchEnabled = false
         layer.contentsScale = displayContentsScale
@@ -454,7 +453,7 @@ final class InkCanvasView: UIView {
         sendSamples([(touch, loc)], strokeID: id)
 
         let live = makeStrokeLayer(color: color.withAlphaComponent(0.9), lineWidth: CGFloat(coordinator.penWidth))
-        livePath.removeAllSubpaths()
+        livePath = CGMutablePath()
         livePath.move(to: loc)
         live.path = livePath.copy(using: nil)
         layer.addSublayer(live)
@@ -561,7 +560,7 @@ final class InkCanvasView: UIView {
         activeStrokeID = 0
         liveLayer = nil
         predictedLayer = nil
-        livePath.removeAllSubpaths()
+        livePath = CGMutablePath()
     }
 
     // MARK: Helpers
@@ -636,9 +635,9 @@ final class InkCanvasView: UIView {
         }
         // Anchor at top-left so the layer's frame maps 1:1 onto page coords;
         // the path is translated by -rect.origin to match.
-        var transform = CGAffineTransform(translationX: -rect.origin.x, y: -rect.origin.y)
+        let transform = CGAffineTransform(translationX: -rect.origin.x, y: -rect.origin.y)
         let shifted = CGMutablePath()
-        shifted.addPath(path, transform: &transform)
+        shifted.addPath(path, transform: transform)
         layer.path = shifted
         layer.bounds = CGRect(origin: .zero, size: rect.size)
         layer.anchorPoint = CGPoint(x: 0, y: 0)

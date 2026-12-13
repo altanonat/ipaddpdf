@@ -89,8 +89,8 @@ final class RustInkDocument: @unchecked Sendable {
         if need == 0 || need == UInt32.max { return [] }
         var ids = [UInt64](repeating: 0, count: Int(need))
         let wrote = ids.withUnsafeMutableBufferPointer { prink_page_stroke_ids(ptr, page, $0.baseAddress, UInt32(need)) }
-        ids.count = max(0, min(Int(wrote), ids.count))
-        return ids
+        let m = max(0, min(Int(wrote), ids.count))
+        return Array(ids.prefix(m))
     }
 
     func strokeData(id: UInt64) -> RustStrokeData? {

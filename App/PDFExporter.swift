@@ -76,7 +76,7 @@ enum PDFExporter {
 
             // Repaint any pre-existing annotations so they are flattened too.
             for annotation in page.annotations {
-                annotation.draw(with: .cropBox, to: context)
+                annotation.draw(with: .cropBox, in: context)
             }
 
             drawInk(pageIndex: index, ink: ink, nativeSize: nativeSize,
