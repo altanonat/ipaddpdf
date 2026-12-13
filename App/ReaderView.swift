@@ -77,6 +77,7 @@ final class FastReaderScrollView: UIScrollView {
     private let renderQueue = DispatchQueue(label: "prink.render", qos: .userInitiated)
 
     private var needsFit = true
+    private var isRelayingOut = false
     private var lastBoundsSize: CGSize = .zero
     private var lastVisibleRange: Range<Int>?
     private var lastReportedPageIndex: Int = -1
@@ -142,6 +143,7 @@ final class FastReaderScrollView: UIScrollView {
         // Always flush cached page bitmaps from any previous document!
         imageCache.removeAllObjects()
 
+        isRelayingOut = true
         for pv in pageViews.values { pv.removeFromSuperview() }
         pageViews.removeAll()
         lastVisibleRange = nil
@@ -154,7 +156,7 @@ final class FastReaderScrollView: UIScrollView {
         if let doc {
             pdfPages = (0..<doc.pageCount).compactMap { doc.page(at: $0) }
         }
-        // Reset zoom safely before laying out new content.
+        // Reset zoom safely while `isRelayingOut` suppresses delegate callbacks.
         setZoomScale(1.0, animated: false)
         contentInset = .zero
         contentOffset = .zero
@@ -163,35 +165,44 @@ final class FastReaderScrollView: UIScrollView {
             contentView.bounds = .zero
             contentView.center = .zero
             contentSize = .zero
+            isRelayingOut = false
             coordinator?.updateCurrentPage(index: 0, total: 0)
             return
         }
         computePageSizes()
         needsFit = true
         relayoutContent()
+        isRelayingOut = false
         if bounds.width > 0 { fitWidth(animated: false) }
         updateVisiblePages(forceRender: true)
         reportCurrentPageIfNeeded()
     }
 
     /// Slot list changed (blank page inserted/deleted): rebuild layout and
-    /// page views, keeping the reader on the same page at the same zoom.
-    func applySlots(_ newSlots: [PageSlot]) {
+    /// page views, keeping the same zoom and focusing `focusIndex` if provided.
+    func applySlots(_ newSlots: [PageSlot], focusIndex: Int? = nil) {
         if newSlots == slots { return }
         activeInkCanvas?.finishOrCancelActiveGesture()
-        let anchorIndex = min(currentPageIndex ?? 0, max(0, newSlots.count - 1))
+        let anchorIndex = min(focusIndex ?? (currentPageIndex ?? 0), max(0, newSlots.count - 1))
         let anchorZoom = max(minimumZoomScale, min(maximumZoomScale, zoomScale))
+
+        // Suppress synchronous UIScrollViewDelegate callbacks while `slots`,
+        // `pageSizes`, and `pageOffsets` are being rebuilt.
+        isRelayingOut = true
         for pv in pageViews.values { pv.removeFromSuperview() }
         pageViews.removeAll()
         lastVisibleRange = nil
         lastReportedPageIndex = -1
         slots = newSlots
+        pageSizes = []
+        pageOffsets = []
         guard !slots.isEmpty else {
             setZoomScale(1.0, animated: false)
             unscaledContentSize = .zero
             contentView.bounds = .zero
             contentView.center = .zero
             contentSize = .zero
+            isRelayingOut = false
             coordinator?.updateCurrentPage(index: 0, total: 0)
             return
         }
@@ -201,10 +212,11 @@ final class FastReaderScrollView: UIScrollView {
         setZoomScale(anchorZoom, animated: false)
         updateContentInsetsForCentering()
         if pageOffsets.indices.contains(anchorIndex) {
-            let maxY = max(0, contentSize.height - bounds.height)
-            let y = min(maxY, max(0, pageOffsets[anchorIndex] * anchorZoom - 12))
+            let maxY = max(-contentInset.top, contentSize.height - bounds.height + contentInset.bottom)
+            let y = min(maxY, max(-contentInset.top, pageOffsets[anchorIndex] * anchorZoom - 12))
             setContentOffset(CGPoint(x: contentOffset.x, y: y), animated: false)
         }
+        isRelayingOut = false
         updateVisiblePages(forceRender: true)
         reportCurrentPageIfNeeded()
     }
@@ -299,6 +311,7 @@ final class FastReaderScrollView: UIScrollView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        guard !isRelayingOut else { return }
         if bounds.size != lastBoundsSize {
             let hadSize = lastBoundsSize != .zero
             lastBoundsSize = bounds.size
@@ -317,7 +330,7 @@ final class FastReaderScrollView: UIScrollView {
     /// Updates page layout safely regardless of current `zoomScale` (never
     /// writes `contentView.frame` directly while `contentView.transform` is scaled).
     private func relayoutContent() {
-        guard !slots.isEmpty else { return }
+        guard !slots.isEmpty, pageSizes.count == slots.count else { return }
         pageOffsets.removeAll(keepingCapacity: true)
         var y = topMargin
         for i in slots.indices {
@@ -332,7 +345,7 @@ final class FastReaderScrollView: UIScrollView {
         contentView.bounds = CGRect(x: 0, y: 0, width: width, height: totalHeight)
         contentView.center = CGPoint(x: width * scale / 2, y: totalHeight * scale / 2)
         contentSize = CGSize(width: width * scale, height: totalHeight * scale)
-        for (i, pv) in pageViews {
+        for (i, pv) in pageViews where pageSizes.indices.contains(i) && pageOffsets.indices.contains(i) {
             pv.frame = frame(forPage: i)
         }
         updateContentInsetsForCentering()
@@ -389,8 +402,10 @@ final class FastReaderScrollView: UIScrollView {
     }
 
     private func pageIndex(atY y: CGFloat) -> Int {
+        let count = min(slots.count, pageOffsets.count)
+        guard count > 0 else { return 0 }
         var lo = 0
-        var hi = slots.count - 1
+        var hi = count - 1
         var ans = 0
         while lo <= hi {
             let mid = (lo + hi) / 2
@@ -405,12 +420,13 @@ final class FastReaderScrollView: UIScrollView {
     }
 
     private func visibleRange(expansionScreens: CGFloat) -> Range<Int>? {
-        guard !slots.isEmpty, bounds.height > 0 else { return nil }
+        let count = min(slots.count, min(pageSizes.count, pageOffsets.count))
+        guard count > 0, bounds.height > 0 else { return nil }
         var rect = visibleContentRect()
         rect.origin.y -= rect.height * expansionScreens
         rect.size.height *= 1 + expansionScreens * 2
         let start = max(0, pageIndex(atY: rect.minY) - 1)
-        let end = min(slots.count, pageIndex(atY: rect.maxY) + 2)
+        let end = min(count, pageIndex(atY: rect.maxY) + 2)
         guard end > start else { return nil }
         return start..<end
     }
@@ -429,7 +445,11 @@ final class FastReaderScrollView: UIScrollView {
     }
 
     private func updateVisiblePages(forceRender: Bool) {
-        guard !slots.isEmpty, bounds.width > 0 else { return }
+        guard !isRelayingOut,
+              !slots.isEmpty,
+              pageSizes.count == slots.count,
+              pageOffsets.count == slots.count,
+              bounds.width > 0 else { return }
         reportCurrentPageIfNeeded()
         guard let range = visibleRange(expansionScreens: 1.2) else { return }
         if !forceRender, let last = lastVisibleRange, last == range { return }
@@ -544,14 +564,17 @@ extension FastReaderScrollView: UIScrollViewDelegate, UIGestureRecognizerDelegat
     func viewForZooming(in scrollView: UIScrollView) -> UIView? { contentView }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard !isRelayingOut else { return }
         updateVisiblePages(forceRender: false)
     }
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        guard !isRelayingOut else { return }
         updateContentInsetsForCentering()
     }
 
     func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+        guard !isRelayingOut else { return }
         updateContentInsetsForCentering()
         updateVisiblePages(forceRender: true)
         for pv in pageViews.values { pv.updateInkScale(scale) }

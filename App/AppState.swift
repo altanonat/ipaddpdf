@@ -288,18 +288,19 @@ final class InkCoordinator: ObservableObject {
         }
     }
 
-    /// Insert a blank page before/after the page currently on screen.
+    /// Insert a blank page before/after the page currently on screen and jump
+    /// directly to the newly added page.
     func insertBlankPage(style: PageStyle, size: PageSizeOption, before: Bool) {
         let key = nextBlankKey
         nextBlankKey += 1
         let slot = PageSlot.blank(key: key, style: style,
                                   width: Double(size.size.width), height: Double(size.size.height))
         let current = readerView?.currentPageIndex ?? (before ? 0 : slots.count)
-        let at = before ? current : current + 1
-        slots.insert(slot, at: min(max(at, 0), slots.count))
+        let insertAt = min(max(before ? current : current + 1, 0), slots.count)
+        slots.insert(slot, at: insertAt)
         totalPages = slots.count
         saveManifest()
-        readerView?.applySlots(slots)
+        readerView?.applySlots(slots, focusIndex: insertAt)
         bump()
     }
 
