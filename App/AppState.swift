@@ -90,6 +90,12 @@ final class InkCoordinator: ObservableObject {
     var canUndo: Bool { ink.canUndo }
     var canRedo: Bool { ink.canRedo }
 
+    /// Style of the current page if it is a blank page, or nil for a PDF page.
+    var currentBlankPageStyle: PageStyle? {
+        guard slots.indices.contains(currentPageIndex) else { return nil }
+        return slots[currentPageIndex].blankStyle
+    }
+
     init() {
         loadSettings()
     }
@@ -219,6 +225,51 @@ final class InkCoordinator: ObservableObject {
         documentTitle = trimmed
         saveManifest()
         bump()
+    }
+
+    /// Renames any notebook or imported PDF in the library by updating (or
+    /// creating) its `.pages.json` manifest without touching its ink file.
+    static func renameManifest(at manifestURL: URL, pdfURL: URL?, to newTitle: String) {
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var manifest: NotebookManifest
+        if let data = try? Data(contentsOf: manifestURL),
+           let decoded = try? JSONDecoder().decode(NotebookManifest.self, from: data) {
+            manifest = decoded
+            manifest.title = trimmed
+        } else if let pdfURL, let doc = PDFDocument(url: pdfURL) {
+            let slots = (0..<doc.pageCount).map { PageSlot.pdf(index: $0) }
+            manifest = NotebookManifest(title: trimmed, slots: slots, nextBlankKey: PageSlot.firstBlankKey)
+        } else {
+            return
+        }
+        guard let data = try? JSONEncoder().encode(manifest) else { return }
+        let tmp = manifestURL.appendingPathExtension("tmp")
+        do {
+            try data.write(to: tmp, options: .atomic)
+            if FileManager.default.fileExists(atPath: manifestURL.path) {
+                try FileManager.default.removeItem(at: manifestURL)
+            }
+            try FileManager.default.moveItem(at: tmp, to: manifestURL)
+        } catch {
+            print("[prink] library rename failed: \(error)")
+        }
+    }
+
+    /// Change the template style of the current blank page without disturbing
+    /// any ink already drawn on it.
+    func changeCurrentBlankPageStyle(_ newStyle: PageStyle) {
+        guard let idx = readerView?.currentPageIndex,
+              slots.indices.contains(idx),
+              case .blank(let key, _, let width, let height) = slots[idx] else { return }
+        slots[idx] = .blank(key: key, style: newStyle, width: width, height: height)
+        saveManifest()
+        readerView?.updatePageTemplate(at: idx, style: newStyle)
+        bump()
+    }
+
+    func scrollToPage(_ index: Int) {
+        readerView?.scrollToPage(index, animated: true)
     }
 
     private func saveManifest() {

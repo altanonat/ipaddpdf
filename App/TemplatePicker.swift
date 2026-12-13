@@ -15,14 +15,18 @@ enum TemplateTarget: String, Identifiable {
         case .afterCurrent: return "Insert Page After"
         }
     }
+
+    var showsNameField: Bool { self == .newNotebook }
 }
 
-/// Style + page-size picker used both for starting a blank notebook and
-/// for inserting a page before/after the current one.
+/// Style + page-size picker (with optional notebook title field when creating
+/// a new blank notebook).
 struct TemplatePickerView: View {
     let title: String
-    var onCreate: (PageStyle, PageSizeOption) -> Void
+    var showsNameField: Bool = false
+    var onCreate: (String, PageStyle, PageSizeOption) -> Void
 
+    @State private var notebookName: String = ""
     @State private var style: PageStyle = .ruled
     @State private var pageSize: PageSizeOption = .a4
     @Environment(\.dismiss) private var dismiss
@@ -31,6 +35,16 @@ struct TemplatePickerView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    if showsNameField {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Notebook name")
+                                .font(.headline)
+                            TextField("Optional (e.g. Lecture Notes)", text: $notebookName)
+                                .textFieldStyle(.roundedBorder)
+                                .submitLabel(.done)
+                        }
+                    }
+
                     Text("Page style")
                         .font(.headline)
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 14) {
@@ -58,7 +72,7 @@ struct TemplatePickerView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Create") {
-                        onCreate(style, pageSize)
+                        onCreate(notebookName, style, pageSize)
                         dismiss()
                     }
                 }

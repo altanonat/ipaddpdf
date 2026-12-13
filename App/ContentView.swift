@@ -1,3 +1,4 @@
+import PDFKit
 import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
@@ -5,6 +6,17 @@ import UIKit
 struct LibraryNotebook: Identifiable {
     let url: URL            // manifest URL inside the notebook folder
     let title: String
+    let pageCount: Int
+    let modifiedDate: Date
+    var id: URL { url }
+}
+
+struct LibraryPDF: Identifiable {
+    let url: URL            // imported PDF file URL
+    let manifestURL: URL    // companion .pages.json manifest
+    let title: String
+    let pageCount: Int?
+    let modifiedDate: Date
     var id: URL { url }
 }
 
@@ -13,16 +25,41 @@ struct ExportedPDF: Identifiable {
     let url: URL
 }
 
+enum RenameTarget {
+    case currentDocument
+    case libraryNotebook(LibraryNotebook)
+    case libraryPDF(LibraryPDF)
+
+    var alertTitle: String {
+        switch self {
+        case .currentDocument: return "Rename"
+        case .libraryNotebook: return "Rename Notebook"
+        case .libraryPDF: return "Rename PDF"
+        }
+    }
+
+    var currentTitle: String {
+        switch self {
+        case .currentDocument: return ""
+        case .libraryNotebook(let item): return item.title
+        case .libraryPDF(let item): return item.title
+        }
+    }
+}
+
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var coordinator = InkCoordinator()
     @State private var documentURL: URL?
     @State private var notebookFolder: URL?
-    @State private var libraryItems: [URL] = []
+    @State private var libraryPDFs: [LibraryPDF] = []
     @State private var libraryNotebooks: [LibraryNotebook] = []
+    @State private var librarySearch = ""
     @State private var showImporter = false
     @State private var showPenSettings = false
-    @State private var showRenameAlert = false
+    @State private var showPageJump = false
+    @State private var pageJumpInput = ""
+    @State private var renameTarget: RenameTarget?
     @State private var renameDraft = ""
     @State private var activeTemplateTarget: TemplateTarget?
     @State private var exportedPDF: ExportedPDF?
@@ -31,6 +68,18 @@ struct ContentView: View {
     @State private var alertMessage: String?
 
     private var hasDocument: Bool { documentURL != nil || notebookFolder != nil }
+
+    private var filteredNotebooks: [LibraryNotebook] {
+        let q = librarySearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return libraryNotebooks }
+        return libraryNotebooks.filter { $0.title.localizedCaseInsensitiveContains(q) }
+    }
+
+    private var filteredPDFs: [LibraryPDF] {
+        let q = librarySearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return libraryPDFs }
+        return libraryPDFs.filter { $0.title.localizedCaseInsensitiveContains(q) }
+    }
 
     var body: some View {
         let _ = coordinator.revision  // refresh undo/redo enable-state
@@ -73,8 +122,8 @@ struct ContentView: View {
                 ShareSheet(activityItems: [item.url])
             }
             .sheet(item: $activeTemplateTarget) { target in
-                TemplatePickerView(title: target.sheetTitle) { style, size in
-                    handleTemplate(target: target, style: style, size: size)
+                TemplatePickerView(title: target.sheetTitle, showsNameField: target.showsNameField) { name, style, size in
+                    handleTemplate(target: target, name: name, style: style, size: size)
                 }
             }
             .alert(alertTitle, isPresented: Binding(
@@ -85,13 +134,13 @@ struct ContentView: View {
             } message: {
                 Text(alertMessage ?? "")
             }
-            .alert("Rename Notebook", isPresented: $showRenameAlert) {
+            .alert(renameTarget?.alertTitle ?? "Rename", isPresented: Binding(
+                get: { renameTarget != nil },
+                set: { if !$0 { renameTarget = nil } }
+            )) {
                 TextField("Title", text: $renameDraft)
-                Button("Cancel", role: .cancel) {}
-                Button("Save") {
-                    coordinator.renameCurrentDocument(to: renameDraft)
-                    refreshLibrary()
-                }
+                Button("Cancel", role: .cancel) { renameTarget = nil }
+                Button("Save") { applyRename() }
             }
             .onAppear { refreshLibrary() }
         }
@@ -100,6 +149,34 @@ struct ContentView: View {
     private func presentError(title: String, message: String) {
         alertTitle = title
         alertMessage = message
+    }
+
+    private func beginRename(_ target: RenameTarget) {
+        switch target {
+        case .currentDocument:
+            renameDraft = coordinator.documentTitle ?? ""
+        case .libraryNotebook(let item):
+            renameDraft = item.title
+        case .libraryPDF(let item):
+            renameDraft = item.title
+        }
+        renameTarget = target
+    }
+
+    private func applyRename() {
+        guard let target = renameTarget else { return }
+        let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        renameTarget = nil
+        guard !trimmed.isEmpty else { return }
+        switch target {
+        case .currentDocument:
+            coordinator.renameCurrentDocument(to: trimmed)
+        case .libraryNotebook(let item):
+            InkCoordinator.renameManifest(at: item.url, pdfURL: nil, to: trimmed)
+        case .libraryPDF(let item):
+            InkCoordinator.renameManifest(at: item.manifestURL, pdfURL: item.url, to: trimmed)
+        }
+        refreshLibrary()
     }
 
     // MARK: - Top menu bar (always visible, part of the layout — not an overlay)
@@ -120,15 +197,21 @@ struct ContentView: View {
 
     private var topMenuSimple: some View {
         HStack(spacing: 10) {
+            Text("Prink")
+                .font(.headline)
+            Spacer()
+            Button {
+                activeTemplateTarget = .newNotebook
+            } label: {
+                Label("New Notebook", systemImage: "note.text.badge.plus")
+            }
+            .buttonStyle(.bordered)
             Button { showImporter = true } label: {
                 Label("Open PDF", systemImage: "folder")
             }
-            .buttonStyle(.bordered)
-            Text("PDF Reader")
-                .font(.headline)
-            Spacer()
+            .buttonStyle(.borderedProminent)
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 14)
         .padding(.vertical, 8)
     }
 
@@ -141,17 +224,24 @@ struct ContentView: View {
             .help("Back to Library")
 
             VStack(alignment: .leading, spacing: 1) {
-                Text(coordinator.documentTitle ?? "")
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
+                Button { beginRename(.currentDocument) } label: {
+                    HStack(spacing: 4) {
+                        Text(coordinator.documentTitle ?? "")
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        Image(systemName: "pencil")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .buttonStyle(.plain)
+                .help("Tap to rename")
+
                 if coordinator.totalPages > 0 {
-                    Text("Page \(coordinator.currentPageIndex + 1) of \(coordinator.totalPages)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+                    pageJumpButton(compact: false)
                 }
             }
-            .frame(maxWidth: 155, alignment: .leading)
+            .frame(maxWidth: 170, alignment: .leading)
 
             toolPicker
             quickSwatches
@@ -198,9 +288,7 @@ struct ContentView: View {
             pageMenu
 
             if coordinator.totalPages > 0 {
-                Text("\(coordinator.currentPageIndex + 1)/\(coordinator.totalPages)")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                pageJumpButton(compact: true)
             }
 
             Spacer(minLength: 4)
@@ -222,6 +310,93 @@ struct ContentView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
+    }
+
+    private func pageJumpButton(compact: Bool) -> some View {
+        Button {
+            pageJumpInput = "\(coordinator.currentPageIndex + 1)"
+            showPageJump = true
+        } label: {
+            if compact {
+                Text("\(coordinator.currentPageIndex + 1)/\(coordinator.totalPages)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("Page \(coordinator.currentPageIndex + 1) of \(coordinator.totalPages)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+        }
+        .buttonStyle(.plain)
+        .help("Jump to page")
+        .popover(isPresented: $showPageJump) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Go to Page")
+                    .font(.headline)
+
+                HStack(spacing: 8) {
+                    Button {
+                        let target = max(0, coordinator.currentPageIndex - 1)
+                        coordinator.scrollToPage(target)
+                        pageJumpInput = "\(target + 1)"
+                    } label: {
+                        Image(systemName: "chevron.up")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(coordinator.currentPageIndex <= 0)
+
+                    TextField("Page", text: $pageJumpInput)
+                        .textFieldStyle(.roundedBorder)
+                        .keyboardType(.numberPad)
+                        .frame(width: 72)
+                        .multilineTextAlignment(.center)
+                        .onSubmit { jumpToInputPage() }
+
+                    Text("of \(coordinator.totalPages)")
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+
+                    Button("Go") { jumpToInputPage() }
+                        .buttonStyle(.borderedProminent)
+
+                    Button {
+                        let target = min(coordinator.totalPages - 1, coordinator.currentPageIndex + 1)
+                        coordinator.scrollToPage(target)
+                        pageJumpInput = "\(target + 1)"
+                    } label: {
+                        Image(systemName: "chevron.down")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(coordinator.currentPageIndex >= coordinator.totalPages - 1)
+                }
+
+                if coordinator.totalPages > 1 {
+                    Slider(
+                        value: Binding(
+                            get: { Double(coordinator.currentPageIndex + 1) },
+                            set: { newValue in
+                                let target = max(0, min(coordinator.totalPages - 1, Int(newValue.rounded()) - 1))
+                                pageJumpInput = "\(target + 1)"
+                                coordinator.scrollToPage(target)
+                            }
+                        ),
+                        in: 1...Double(coordinator.totalPages),
+                        step: 1
+                    )
+                }
+            }
+            .padding(16)
+            .frame(width: 280)
+        }
+    }
+
+    private func jumpToInputPage() {
+        guard let num = Int(pageJumpInput.trimmingCharacters(in: .whitespacesAndNewlines)),
+              coordinator.totalPages > 0 else { return }
+        let clamped = max(1, min(coordinator.totalPages, num))
+        coordinator.scrollToPage(clamped - 1)
+        showPageJump = false
     }
 
     private var toolPicker: some View {
@@ -313,12 +488,12 @@ struct ContentView: View {
                 Toggle(isOn: $coordinator.allowFingerDrawing) {
                     Label("Draw with finger (2 fingers scroll)", systemImage: "hand.draw")
                 }
-                Text("Apple Pencil writes in Pen mode while 1 finger scrolls. Double-tap Pencil to toggle Pen/Eraser.")
+                Text("Tip: Hold Apple Pencil still at the end of a line to snap it straight. Double-tap Pencil to toggle Pen/Eraser.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
             .padding(16)
-            .frame(width: 330)
+            .frame(width: 340)
         }
     }
 
@@ -344,6 +519,24 @@ struct ContentView: View {
             } label: {
                 Label("Insert page after current", systemImage: "arrow.down.to.line")
             }
+            if let currentStyle = coordinator.currentBlankPageStyle {
+                Divider()
+                Menu {
+                    ForEach(PageStyle.allCases) { style in
+                        Button {
+                            coordinator.changeCurrentBlankPageStyle(style)
+                        } label: {
+                            if style == currentStyle {
+                                Label(style.displayName, systemImage: "checkmark")
+                            } else {
+                                Label(style.displayName, systemImage: style.symbolName)
+                            }
+                        }
+                    }
+                } label: {
+                    Label("Change page style", systemImage: "rectangle.grid.2x2")
+                }
+            }
             Divider()
             Button(role: .destructive) {
                 coordinator.deleteCurrentPage()
@@ -355,12 +548,15 @@ struct ContentView: View {
             Image(systemName: "doc.badge.plus")
         }
         .buttonStyle(.bordered)
-        .help("Add or delete pages")
+        .help("Add, style, or delete pages")
         .accessibilityLabel("Pages menu")
     }
 
     private var moreMenu: some View {
         Menu {
+            Button { beginRename(.currentDocument) } label: {
+                Label(notebookFolder != nil ? "Rename notebook…" : "Rename document…", systemImage: "pencil")
+            }
             Button { showImporter = true } label: {
                 Label("Import another PDF…", systemImage: "folder")
             }
@@ -373,15 +569,6 @@ struct ContentView: View {
             }
             Button { coordinator.readerView?.zoomToFit() } label: {
                 Label("Fit page width", systemImage: "arrow.up.left.and.arrow.down.right")
-            }
-            if notebookFolder != nil {
-                Divider()
-                Button {
-                    renameDraft = coordinator.documentTitle ?? ""
-                    showRenameAlert = true
-                } label: {
-                    Label("Rename notebook…", systemImage: "pencil")
-                }
             }
             Divider()
             Button(role: .destructive) { coordinator.clearCurrentPage() } label: {
@@ -403,10 +590,12 @@ struct ContentView: View {
         HStack(spacing: 6) {
             Button { coordinator.undo() } label: { Image(systemName: "arrow.uturn.backward") }
                 .disabled(!coordinator.canUndo)
-                .help("Undo")
+                .keyboardShortcut("z", modifiers: .command)
+                .help("Undo (⌘Z)")
             Button { coordinator.redo() } label: { Image(systemName: "arrow.uturn.forward") }
                 .disabled(!coordinator.canRedo)
-                .help("Redo")
+                .keyboardShortcut("z", modifiers: [.command, .shift])
+                .help("Redo (⇧⌘Z)")
         }
         .buttonStyle(.bordered)
     }
@@ -414,26 +603,41 @@ struct ContentView: View {
     private var zoomButtons: some View {
         HStack(spacing: 6) {
             Button { coordinator.readerView?.zoom(by: 1.3) } label: { Image(systemName: "plus.magnifyingglass") }
-                .help("Zoom in")
+                .keyboardShortcut("=", modifiers: .command)
+                .help("Zoom in (⌘+)")
             Button { coordinator.readerView?.zoom(by: 1 / 1.3) } label: { Image(systemName: "minus.magnifyingglass") }
-                .help("Zoom out")
+                .keyboardShortcut("-", modifiers: .command)
+                .help("Zoom out (⌘-)")
             Button { coordinator.readerView?.zoomToFit() } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
-                .help("Fit page width")
+                .keyboardShortcut("0", modifiers: .command)
+                .help("Fit page width (⌘0)")
         }
         .buttonStyle(.bordered)
     }
 
-    // MARK: - Empty state / library
+    // MARK: - Library
 
     private var libraryView: some View {
-        VStack(spacing: 24) {
+        Group {
+            if libraryNotebooks.isEmpty && libraryPDFs.isEmpty {
+                emptyLibraryView
+            } else {
+                populatedLibraryView
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(uiColor: .systemGroupedBackground))
+    }
+
+    private var emptyLibraryView: some View {
+        VStack(spacing: 22) {
             Image(systemName: "doc.richtext")
                 .font(.system(size: 72))
                 .foregroundStyle(.secondary)
-            Text("Open a PDF to start reading and annotating with Apple Pencil.")
+            Text("Open a PDF or start a blank notebook to take notes with Apple Pencil.")
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
-                .frame(maxWidth: 480)
+                .frame(maxWidth: 460)
             HStack(spacing: 12) {
                 Button { showImporter = true } label: {
                     Label("Open PDF", systemImage: "folder")
@@ -446,57 +650,152 @@ struct ContentView: View {
                 }
                 .buttonStyle(.bordered)
             }
-
-            if !libraryNotebooks.isEmpty {
-                Divider().frame(maxWidth: 520)
-                Text("Notebooks").font(.headline)
-                List(libraryNotebooks) { item in
-                    Button {
-                        openNotebook(manifestURL: item.url)
-                    } label: {
-                        Label(item.title, systemImage: "note.text")
-                    }
-                    .swipeActions(edge: .trailing) {
-                        Button(role: .destructive) { deleteNotebook(item) } label: {
-                            Label("Delete", systemImage: "trash")
-                        }
-                    }
-                    .contextMenu {
-                        Button(role: .destructive) { deleteNotebook(item) } label: {
-                            Label("Delete notebook", systemImage: "trash")
-                        }
-                    }
-                }
-                .frame(maxWidth: 560, maxHeight: 200)
-                .listStyle(.insetGrouped)
-            }
-
-            if !libraryItems.isEmpty {
-                Divider().frame(maxWidth: 520)
-                Text("Library").font(.headline)
-                List(libraryItems, id: \.self) { url in
-                    Button {
-                        openExisting(url)
-                    } label: {
-                        Label(url.lastPathComponent, systemImage: "doc.text")
-                    }
-                    .swipeActions(edge: .trailing) {
-                        Button(role: .destructive) { deleteImportedPDF(url) } label: {
-                            Label("Delete", systemImage: "trash")
-                        }
-                    }
-                    .contextMenu {
-                        Button(role: .destructive) { deleteImportedPDF(url) } label: {
-                            Label("Delete PDF and its notes", systemImage: "trash")
-                        }
-                    }
-                }
-                .frame(maxWidth: 560, maxHeight: 320)
-                .listStyle(.insetGrouped)
-            }
         }
         .padding()
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var populatedLibraryView: some View {
+        VStack(spacing: 0) {
+            if libraryNotebooks.count + libraryPDFs.count >= 2 {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.secondary)
+                    TextField("Search notebooks and PDFs", text: $librarySearch)
+                        .textFieldStyle(.plain)
+                    if !librarySearch.isEmpty {
+                        Button { librarySearch = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color(uiColor: .secondarySystemGroupedBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .frame(maxWidth: 680)
+                .padding(.horizontal, 20)
+                .padding(.top, 14)
+                .padding(.bottom, 4)
+            }
+
+            List {
+                if !filteredNotebooks.isEmpty {
+                    Section("Notebooks") {
+                        ForEach(filteredNotebooks) { item in
+                            Button {
+                                openNotebook(manifestURL: item.url)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "note.text")
+                                        .font(.title3)
+                                        .foregroundStyle(Color.accentColor)
+                                        .frame(width: 28)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.title)
+                                            .font(.body.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                        Text("\(pageCountLabel(item.pageCount)) · \(formattedDate(item.modifiedDate))")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .padding(.vertical, 2)
+                            }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button(role: .destructive) { deleteNotebook(item) } label: {
+                                    Label("Delete", systemImage: "trash")
+                                }
+                                Button { beginRename(.libraryNotebook(item)) } label: {
+                                    Label("Rename", systemImage: "pencil")
+                                }
+                                .tint(.blue)
+                            }
+                            .contextMenu {
+                                Button { beginRename(.libraryNotebook(item)) } label: {
+                                    Label("Rename notebook…", systemImage: "pencil")
+                                }
+                                Button(role: .destructive) { deleteNotebook(item) } label: {
+                                    Label("Delete notebook", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !filteredPDFs.isEmpty {
+                    Section("PDFs") {
+                        ForEach(filteredPDFs) { item in
+                            Button {
+                                openExisting(item.url)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "doc.text.fill")
+                                        .font(.title3)
+                                        .foregroundStyle(.red.opacity(0.85))
+                                        .frame(width: 28)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.title)
+                                            .font(.body.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                        let meta = item.pageCount.map { "\(pageCountLabel($0)) · " } ?? ""
+                                        Text("\(meta)\(formattedDate(item.modifiedDate))")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .padding(.vertical, 2)
+                            }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button(role: .destructive) { deleteImportedPDF(item.url) } label: {
+                                    Label("Delete", systemImage: "trash")
+                                }
+                                Button { beginRename(.libraryPDF(item)) } label: {
+                                    Label("Rename", systemImage: "pencil")
+                                }
+                                .tint(.blue)
+                            }
+                            .contextMenu {
+                                Button { beginRename(.libraryPDF(item)) } label: {
+                                    Label("Rename PDF…", systemImage: "pencil")
+                                }
+                                Button(role: .destructive) { deleteImportedPDF(item.url) } label: {
+                                    Label("Delete PDF and its notes", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if filteredNotebooks.isEmpty && filteredPDFs.isEmpty && !librarySearch.isEmpty {
+                    Section {
+                        Text("No matches for \"\(librarySearch)\"")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .frame(maxWidth: 720)
+        }
+    }
+
+    private func pageCountLabel(_ count: Int) -> String {
+        count == 1 ? "1 page" : "\(count) pages"
+    }
+
+    private func formattedDate(_ date: Date) -> String {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .short
+        return formatter.localizedString(for: date, relativeTo: Date())
     }
 
     // MARK: - Library handling
@@ -526,27 +825,54 @@ struct ContentView: View {
         pdfURL.deletingPathExtension().appendingPathExtension("pages.json")
     }
 
-    private func refreshLibrary() {
-        var found: [URL] = []
-        if let enumerator = FileManager.default.enumerator(at: libraryDirectory(), includingPropertiesForKeys: nil) {
-            for case let url as URL in enumerator {
-                if url.pathExtension.lowercased() == "pdf" { found.append(url) }
+    private func latestModifiedDate(for urls: [URL]) -> Date {
+        var latest = Date.distantPast
+        for u in urls {
+            if let values = try? u.resourceValues(forKeys: [.contentModificationDateKey]),
+               let date = values.contentModificationDate,
+               date > latest {
+                latest = date
             }
         }
-        libraryItems = found.sorted { $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending }
+        return latest == .distantPast ? Date() : latest
+    }
+
+    private func refreshLibrary() {
+        var foundPDFs: [LibraryPDF] = []
+        if let enumerator = FileManager.default.enumerator(at: libraryDirectory(), includingPropertiesForKeys: [.contentModificationDateKey]) {
+            for case let url as URL in enumerator where url.pathExtension.lowercased() == "pdf" {
+                let manifestURL = pdfManifestURL(for: url)
+                let inkURL = sidecarURL(for: url)
+                var title = url.deletingPathExtension().lastPathComponent
+                var pageCount: Int?
+                if let data = try? Data(contentsOf: manifestURL),
+                   let manifest = try? JSONDecoder().decode(NotebookManifest.self, from: data) {
+                    title = manifest.title
+                    pageCount = manifest.slots.count
+                }
+                let modified = latestModifiedDate(for: [url, manifestURL, inkURL])
+                foundPDFs.append(LibraryPDF(url: url, manifestURL: manifestURL, title: title,
+                                            pageCount: pageCount, modifiedDate: modified))
+            }
+        }
+        libraryPDFs = foundPDFs.sorted { $0.modifiedDate > $1.modifiedDate }
 
         var notebooks: [LibraryNotebook] = []
-        if let enumerator = FileManager.default.enumerator(at: notebooksDirectory(), includingPropertiesForKeys: nil) {
+        if let enumerator = FileManager.default.enumerator(at: notebooksDirectory(), includingPropertiesForKeys: [.contentModificationDateKey]) {
             for case let url as URL in enumerator where url.lastPathComponent == "notebook.pages.json" {
                 var title = "Notebook"
+                var pageCount = 1
                 if let data = try? Data(contentsOf: url),
                    let manifest = try? JSONDecoder().decode(NotebookManifest.self, from: data) {
                     title = manifest.title
+                    pageCount = max(1, manifest.slots.count)
                 }
-                notebooks.append(LibraryNotebook(url: url, title: title))
+                let inkURL = url.deletingLastPathComponent().appendingPathComponent("notebook.ink")
+                let modified = latestModifiedDate(for: [url, inkURL])
+                notebooks.append(LibraryNotebook(url: url, title: title, pageCount: pageCount, modifiedDate: modified))
             }
         }
-        libraryNotebooks = notebooks.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        libraryNotebooks = notebooks.sorted { $0.modifiedDate > $1.modifiedDate }
     }
 
     private func importPDF(_ source: URL) {
@@ -573,7 +899,7 @@ struct ContentView: View {
             pdfURL: url,
             sidecarURL: sidecarURL(for: url),
             manifestURL: pdfManifestURL(for: url),
-            title: url.lastPathComponent
+            title: url.deletingPathExtension().lastPathComponent
         )
         documentURL = url
         notebookFolder = nil
@@ -597,18 +923,20 @@ struct ContentView: View {
         return "Notebook — \(formatter.string(from: Date()))"
     }
 
-    private func createNotebook(style: PageStyle, size: PageSizeOption) {
+    private func createNotebook(name: String, style: PageStyle, size: PageSizeOption) {
         do {
             let fm = FileManager.default
             let folder = notebooksDirectory().appendingPathComponent(UUID().uuidString, isDirectory: true)
             try fm.createDirectory(at: folder, withIntermediateDirectories: true)
             let first = PageSlot.blank(key: PageSlot.firstBlankKey, style: style,
                                        width: Double(size.size.width), height: Double(size.size.height))
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalTitle = trimmed.isEmpty ? defaultNotebookTitle() : trimmed
             coordinator.prepareDocument(
                 pdfURL: nil,
                 sidecarURL: folder.appendingPathComponent("notebook.ink"),
                 manifestURL: folder.appendingPathComponent("notebook.pages.json"),
-                title: defaultNotebookTitle(),
+                title: finalTitle,
                 initialSlots: [first]
             )
             documentURL = nil
@@ -619,10 +947,10 @@ struct ContentView: View {
         }
     }
 
-    private func handleTemplate(target: TemplateTarget, style: PageStyle, size: PageSizeOption) {
+    private func handleTemplate(target: TemplateTarget, name: String, style: PageStyle, size: PageSizeOption) {
         switch target {
         case .newNotebook:
-            createNotebook(style: style, size: size)
+            createNotebook(name: name, style: style, size: size)
         case .beforeCurrent:
             coordinator.insertBlankPage(style: style, size: size, before: true)
         case .afterCurrent:

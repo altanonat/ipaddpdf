@@ -177,6 +177,7 @@ final class FastReaderScrollView: UIScrollView {
     /// Slot list changed (blank page inserted/deleted): rebuild layout and
     /// page views, keeping the reader on the same page at the same zoom.
     func applySlots(_ newSlots: [PageSlot]) {
+        if newSlots == slots { return }
         activeInkCanvas?.finishOrCancelActiveGesture()
         let anchorIndex = min(currentPageIndex ?? 0, max(0, newSlots.count - 1))
         let anchorZoom = max(minimumZoomScale, min(maximumZoomScale, zoomScale))
@@ -272,6 +273,26 @@ final class FastReaderScrollView: UIScrollView {
 
     func reloadPage(_ index: Int) {
         pageViews[index]?.reloadStrokes()
+    }
+
+    /// Jump smoothly to a specific 0-based page index.
+    func scrollToPage(_ index: Int, animated: Bool) {
+        guard pageOffsets.indices.contains(index) else { return }
+        let maxY = max(-contentInset.top, contentSize.height - bounds.height + contentInset.bottom)
+        let targetY = min(maxY, max(-contentInset.top, pageOffsets[index] * zoomScale - 12))
+        setContentOffset(CGPoint(x: contentOffset.x, y: targetY), animated: animated)
+        if !animated {
+            updateVisiblePages(forceRender: false)
+        }
+    }
+
+    /// Updates a blank page's template style in place without recreating the
+    /// page view or disturbing scroll position/ink.
+    func updatePageTemplate(at index: Int, style: PageStyle) {
+        guard slots.indices.contains(index),
+              case .blank(let key, _, let width, let height) = slots[index] else { return }
+        slots[index] = .blank(key: key, style: style, width: width, height: height)
+        pageViews[index]?.applyBlankStyle(style, zoom: zoomScale)
     }
 
     // MARK: Layout
@@ -575,29 +596,40 @@ final class PageView: UIView {
         addSubview(imageView)
 
         if let blankStyle {
-            let drawing = TemplateRenderer.drawing(style: blankStyle, size: pageSize)
-            let strokeLayer = CAShapeLayer()
-            strokeLayer.frame = bounds
-            strokeLayer.path = drawing.stroke
-            strokeLayer.strokeColor = TemplateRenderer.lineColor.cgColor
-            strokeLayer.lineWidth = 0.75
-            strokeLayer.fillColor = nil
-            strokeLayer.contentsScale = UIScreen.main.scale
-            layer.addSublayer(strokeLayer)
-            let fillLayer = CAShapeLayer()
-            fillLayer.frame = bounds
-            fillLayer.path = drawing.fill
-            fillLayer.fillColor = TemplateRenderer.lineColor.cgColor
-            fillLayer.strokeColor = nil
-            fillLayer.contentsScale = UIScreen.main.scale
-            layer.addSublayer(fillLayer)
-            templateLayers = [strokeLayer, fillLayer]
+            applyBlankStyle(blankStyle, zoom: 1.0)
         }
 
         addSubview(inkCanvas)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func applyBlankStyle(_ style: PageStyle, zoom: CGFloat) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for tl in templateLayers { tl.removeFromSuperlayer() }
+        templateLayers.removeAll()
+        let drawing = TemplateRenderer.drawing(style: style, size: pageSize)
+        let scale = min(4.0, UIScreen.main.scale * max(zoom, 1.0))
+        let strokeLayer = CAShapeLayer()
+        strokeLayer.frame = bounds
+        strokeLayer.path = drawing.stroke
+        strokeLayer.strokeColor = TemplateRenderer.lineColor.cgColor
+        strokeLayer.lineWidth = 0.75
+        strokeLayer.fillColor = nil
+        strokeLayer.contentsScale = scale
+        let fillLayer = CAShapeLayer()
+        fillLayer.frame = bounds
+        fillLayer.path = drawing.fill
+        fillLayer.fillColor = TemplateRenderer.lineColor.cgColor
+        fillLayer.strokeColor = nil
+        fillLayer.contentsScale = scale
+        // Insert beneath inkCanvas so strokes stay on top of template lines.
+        layer.insertSublayer(strokeLayer, below: inkCanvas.layer)
+        layer.insertSublayer(fillLayer, below: inkCanvas.layer)
+        templateLayers = [strokeLayer, fillLayer]
+        CATransaction.commit()
+    }
 
     func reloadStrokes() { inkCanvas.reloadStrokes() }
 
@@ -668,6 +700,7 @@ final class InkCanvasView: UIView {
 
     // Live stroke state
     private var liveOpaqueColor: UIColor = .red
+    private var liveColorARGB: UInt32 = 0xFFFF0000
     private var liveOpacity: Float = 1.0
     private var liveBaseWidth: CGFloat = 3.0
     private var liveLastPoint: CGPoint?
@@ -676,6 +709,17 @@ final class InkCanvasView: UIView {
     private var liveSmoothedVelocity: CGFloat = 0
     private var liveSmoothedWidth: CGFloat?
     private var liveArcLength: CGFloat = 0
+
+    // Hold-to-snap straight line state
+    private var strokeStartPoint: CGPoint = .zero
+    private var rawStrokePoints: [CGPoint] = []
+    private var snapStillAnchor: CGPoint = .zero
+    private var snapTimer: DispatchWorkItem?
+    private var isSnappedLine = false
+    private var snappedLineEnd: CGPoint = .zero
+    private var snappedLineWidth: CGFloat = 3.0
+    private var snappedLinePressure: Float = 0.65
+    private var snappedLineLayer: CAShapeLayer?
 
     // Touch & Rust tracking
     private var activeTouch: UITouch?
@@ -888,12 +932,22 @@ final class InkCanvasView: UIView {
         sendSamples([(touch, loc)], strokeID: id)
 
         liveOpaqueColor = color.withAlphaComponent(1.0)
+        liveColorARGB = color.argbValue
         liveOpacity = opacity
         liveBaseWidth = CGFloat(coordinator.penWidth)
         liveSmoothedVelocity = 0
         liveSmoothedWidth = nil
         liveArcLength = 0
         liveLastTimestamp = touch.timestamp
+
+        strokeStartPoint = loc
+        rawStrokePoints = [loc]
+        snapStillAnchor = loc
+        isSnappedLine = false
+        snappedLineEnd = loc
+        snappedLinePressure = touchPressure(touch)
+        snapTimer?.cancel()
+        snapTimer = nil
 
         let startWidth = nextLiveWidth(for: touch, point: loc, isStart: true)
         liveLastPoint = loc
@@ -945,6 +999,17 @@ final class InkCanvasView: UIView {
 
         guard activeGestureTool == .pen, activeStrokeID != 0, let container = liveContainerLayer else { return }
 
+        // If already snapped into straight-line mode, smoothly track the
+        // endpoint like a ruler (with gentle horizontal/vertical snapping).
+        if isSnappedLine {
+            snappedLineEnd = snappedEndpoint(from: strokeStartPoint, to: loc)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            updateSnappedLineVisual()
+            CATransaction.commit()
+            return
+        }
+
         // Commit coalesced sub-frame samples (+ the current sample if distinct).
         var samples: [(UITouch, CGPoint)] = []
         if let coalesced = event?.coalescedTouches(for: active) {
@@ -969,8 +1034,20 @@ final class InkCanvasView: UIView {
             activeChunkSegmentCount += 1
             liveLastPoint = p
             liveLastWidth = w
+            if rawStrokePoints.count < 2000 {
+                rawStrokePoints.append(p)
+            }
         }
         flushActiveChunkGeometry()
+
+        // Hold-to-snap timer: if the user holds the Pencil still for 0.45 s
+        // at the end of a roughly straight stroke, snap into a straight line.
+        if hypot(loc.x - snapStillAnchor.x, loc.y - snapStillAnchor.y) > 3.5 {
+            snapStillAnchor = loc
+            scheduleSnapTimer()
+        } else if snapTimer == nil && rawStrokePoints.count >= 4 {
+            scheduleSnapTimer()
+        }
 
         // Predicted tail: hardware-predicted points ahead of the tip, rendered
         // with the exact same bowtie-free capsule path and zero animation lag.
@@ -1035,20 +1112,60 @@ final class InkCanvasView: UIView {
         }
 
         if activeGestureTool == .pen && activeStrokeID != 0 {
-            var samples: [(UITouch, CGPoint)] = []
-            if let coalesced = event?.coalescedTouches(for: active) {
-                samples = coalesced.map { ($0, $0.preciseLocation(in: self)) }
+            snapTimer?.cancel()
+            snapTimer = nil
+
+            let finalStrokeID: UInt64
+            if isSnappedLine {
+                // Replace the raw live stroke with a clean straight line in Rust.
+                coordinator.ink.cancelStroke(id: activeStrokeID)
+                let startMs = UInt64(max(0, strokeStartTimestamp * 1000))
+                let newID = coordinator.ink.beginStroke(
+                    page: pageKey,
+                    colorARGB: liveColorARGB,
+                    baseWidth: Float(liveBaseWidth),
+                    opacity: liveOpacity,
+                    startTimeMs: startMs
+                )
+                if newID != 0 {
+                    let p0 = strokeStartPoint
+                    let p1 = snappedEndpoint(from: p0, to: active.preciseLocation(in: self))
+                    let steps = max(2, min(40, Int((hypot(p1.x - p0.x, p1.y - p0.y) / 8.0).rounded(.up))))
+                    var xs: [Float] = []
+                    var ys: [Float] = []
+                    var ps: [Float] = []
+                    var ts: [UInt32] = []
+                    xs.reserveCapacity(steps + 1)
+                    ys.reserveCapacity(steps + 1)
+                    ps.reserveCapacity(steps + 1)
+                    ts.reserveCapacity(steps + 1)
+                    for i in 0...steps {
+                        let t = CGFloat(i) / CGFloat(steps)
+                        xs.append(Float(p0.x + (p1.x - p0.x) * t))
+                        ys.append(Float(p0.y + (p1.y - p0.y) * t))
+                        ps.append(snappedLinePressure)
+                        ts.append(UInt32(i * 12))
+                    }
+                    coordinator.ink.extendStroke(id: newID, xs: xs, ys: ys, pressures: ps, tMs: ts)
+                    coordinator.ink.finalizeStroke(id: newID, epsilon: 0.25)
+                }
+                finalStrokeID = newID
+            } else {
+                var samples: [(UITouch, CGPoint)] = []
+                if let coalesced = event?.coalescedTouches(for: active) {
+                    samples = coalesced.map { ($0, $0.preciseLocation(in: self)) }
+                }
+                let loc = active.preciseLocation(in: self)
+                if samples.last?.1 != loc { samples.append((active, loc)) }
+                sendSamples(samples, strokeID: activeStrokeID)
+
+                let zoom = scrollView?.zoomScale ?? 1.0
+                let epsilon = Float(0.75 / max(zoom * UIScreen.main.scale, 1.0))
+                coordinator.ink.finalizeStroke(id: activeStrokeID, epsilon: epsilon)
+                finalStrokeID = activeStrokeID
             }
-            let loc = active.preciseLocation(in: self)
-            if samples.last?.1 != loc { samples.append((active, loc)) }
-            sendSamples(samples, strokeID: activeStrokeID)
 
-            let zoom = scrollView?.zoomScale ?? 1.0
-            let epsilon = Float(0.75 / max(zoom * UIScreen.main.scale, 1.0))
-            coordinator.ink.finalizeStroke(id: activeStrokeID, epsilon: epsilon)
-
-            let finalizedData = coordinator.ink.strokeData(id: activeStrokeID)
-            let strokeID = activeStrokeID
+            let finalizedData = finalStrokeID != 0 ? coordinator.ink.strokeData(id: finalStrokeID) : nil
 
             // Atomic swap: remove live chunk layers + predicted tail and add
             // the committed smooth stroke layer in the exact same transaction.
@@ -1057,7 +1174,7 @@ final class InkCanvasView: UIView {
             if let data = finalizedData {
                 let committed = makeCommittedLayer(data)
                 self.layer.addSublayer(committed)
-                strokeLayers[strokeID] = committed
+                strokeLayers[finalStrokeID] = committed
             }
             clearLiveStateInternal()
             CATransaction.commit()
@@ -1116,6 +1233,99 @@ final class InkCanvasView: UIView {
         liveArcLength = 0
         lastEraserPoint = nil
         eraserDidEraseInGesture = false
+        snapTimer?.cancel()
+        snapTimer = nil
+        rawStrokePoints.removeAll(keepingCapacity: true)
+        isSnappedLine = false
+        snappedLineLayer?.removeFromSuperlayer()
+        snappedLineLayer = nil
+    }
+
+    // MARK: Hold-to-Snap Straight Line
+
+    private func scheduleSnapTimer() {
+        snapTimer?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.trySnapToStraightLine()
+        }
+        snapTimer = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
+    }
+
+    private func trySnapToStraightLine() {
+        guard activeTouch != nil, activeGestureTool == .pen, !isSnappedLine,
+              let container = liveContainerLayer,
+              let endPt = rawStrokePoints.last else { return }
+        let startPt = strokeStartPoint
+        let dx = endPt.x - startPt.x
+        let dy = endPt.y - startPt.y
+        let length = hypot(dx, dy)
+        guard length >= 24.0 else { return }
+
+        // Ensure the drawn stroke was genuinely intended as a straight line:
+        // every raw sample must lie reasonably close to start -> end.
+        let maxAllowedDev = max(14.0, length * 0.14)
+        for p in rawStrokePoints {
+            let perp = abs((p.y - startPt.y) * dx - (p.x - startPt.x) * dy) / length
+            if perp > maxAllowedDev { return }
+        }
+
+        isSnappedLine = true
+        snappedLineEnd = snappedEndpoint(from: startPt, to: endPt)
+        snappedLineWidth = max(liveBaseWidth * 0.6, liveSmoothedWidth ?? liveBaseWidth)
+        if let active = activeTouch {
+            snappedLinePressure = max(0.35, touchPressure(active))
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        // Clear freehand live chunks and replace with the crisp straight line.
+        for sub in container.sublayers ?? [] {
+            sub.removeFromSuperlayer()
+        }
+        activeChunkLayer = nil
+        activeChunkPath = nil
+        predictedLayer = nil
+        let lineLayer = makeLiveFillLayer()
+        container.addSublayer(lineLayer)
+        snappedLineLayer = lineLayer
+        updateSnappedLineVisual()
+        CATransaction.commit()
+    }
+
+    /// Gently snaps lines within ±3.5° of horizontal or vertical for crisp
+    /// underlines, dividers, and axes.
+    private func snappedEndpoint(from start: CGPoint, to rawEnd: CGPoint) -> CGPoint {
+        let dx = rawEnd.x - start.x
+        let dy = rawEnd.y - start.y
+        let len = hypot(dx, dy)
+        guard len > 12.0 else { return rawEnd }
+        let angle = atan2(dy, dx)
+        let threshold: CGFloat = 3.5 * .pi / 180.0
+        // Check proximity to 0, ±π/2, ±π
+        let multiples: [CGFloat] = [0, .pi / 2, -.pi / 2, .pi, -.pi]
+        for target in multiples {
+            if abs(angle - target) < threshold {
+                return CGPoint(x: start.x + cos(target) * len, y: start.y + sin(target) * len)
+            }
+        }
+        return rawEnd
+    }
+
+    private func updateSnappedLineVisual() {
+        guard let layer = snappedLineLayer else { return }
+        let path = CGMutablePath()
+        Self.addCapsule(to: path, from: strokeStartPoint, w0: snappedLineWidth,
+                        to: snappedLineEnd, w1: snappedLineWidth, includeStartCap: true)
+        let rawBox = path.boundingBoxOfPath
+        guard !rawBox.isNull, !rawBox.isEmpty else { return }
+        let rect = rawBox.insetBy(dx: -2, dy: -2)
+        var transform = CGAffineTransform(translationX: -rect.origin.x, y: -rect.origin.y)
+        layer.path = path.copy(using: &transform)
+        layer.bounds = CGRect(origin: .zero, size: rect.size)
+        layer.anchorPoint = .zero
+        layer.position = rect.origin
+        layer.contentsScale = displayContentsScale
     }
 
     /// Temporarily stop the reader from pan-scrolling while ink is flowing.

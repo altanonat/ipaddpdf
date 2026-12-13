@@ -49,10 +49,10 @@ enum PDFExporter {
         try fileManager.createDirectory(at: exportsDir, withIntermediateDirectories: true)
 
         let rawBaseName: String
-        if let source {
-            rawBaseName = source.deletingPathExtension().lastPathComponent
-        } else if let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             rawBaseName = title
+        } else if let source {
+            rawBaseName = source.deletingPathExtension().lastPathComponent
         } else {
             rawBaseName = "Notebook"
         }
