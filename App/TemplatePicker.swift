@@ -1,10 +1,20 @@
 import SwiftUI
 
 /// Where a chosen blank-page template ends up.
-enum TemplateTarget {
+enum TemplateTarget: String, Identifiable {
     case newNotebook
     case beforeCurrent
     case afterCurrent
+
+    var id: String { rawValue }
+
+    var sheetTitle: String {
+        switch self {
+        case .newNotebook: return "New Blank Notebook"
+        case .beforeCurrent: return "Insert Page Before"
+        case .afterCurrent: return "Insert Page After"
+        }
+    }
 }
 
 /// Style + page-size picker used both for starting a blank notebook and

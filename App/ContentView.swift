@@ -8,6 +8,11 @@ struct LibraryNotebook: Identifiable {
     var id: URL { url }
 }
 
+struct ExportedPDF: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var coordinator = InkCoordinator()
@@ -16,25 +21,16 @@ struct ContentView: View {
     @State private var libraryItems: [URL] = []
     @State private var libraryNotebooks: [LibraryNotebook] = []
     @State private var showImporter = false
-    @State private var showTemplatePicker = false
     @State private var showPenSettings = false
     @State private var showRenameAlert = false
     @State private var renameDraft = ""
-    @State private var templateTarget: TemplateTarget = .newNotebook
-    @State private var exportURL: URL?
-    @State private var showShare = false
+    @State private var activeTemplateTarget: TemplateTarget?
+    @State private var exportedPDF: ExportedPDF?
+    @State private var isExporting = false
     @State private var alertTitle = "Error"
     @State private var alertMessage: String?
 
     private var hasDocument: Bool { documentURL != nil || notebookFolder != nil }
-
-    private var templateTitle: String {
-        switch templateTarget {
-        case .newNotebook: return "New Blank Notebook"
-        case .beforeCurrent: return "Insert Page Before"
-        case .afterCurrent: return "Insert Page After"
-        }
-    }
 
     var body: some View {
         let _ = coordinator.revision  // refresh undo/redo enable-state
@@ -73,14 +69,12 @@ struct ContentView: View {
                     coordinator.flushSave()
                 }
             }
-            .sheet(isPresented: $showShare) {
-                if let exportURL {
-                    ShareSheet(activityItems: [exportURL])
-                }
+            .sheet(item: $exportedPDF) { item in
+                ShareSheet(activityItems: [item.url])
             }
-            .sheet(isPresented: $showTemplatePicker) {
-                TemplatePickerView(title: templateTitle) { style, size in
-                    handleTemplate(style, size)
+            .sheet(item: $activeTemplateTarget) { target in
+                TemplatePickerView(title: target.sheetTitle) { style, size in
+                    handleTemplate(target: target, style: style, size: size)
                 }
             }
             .alert(alertTitle, isPresented: Binding(
@@ -174,9 +168,15 @@ struct ContentView: View {
             moreMenu
 
             Button { exportPDF() } label: {
-                Label("Export", systemImage: "square.and.arrow.up")
+                if isExporting {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Label("Export", systemImage: "square.and.arrow.up")
+                }
             }
             .buttonStyle(.borderedProminent)
+            .disabled(isExporting)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -209,9 +209,15 @@ struct ContentView: View {
             moreMenu
 
             Button { exportPDF() } label: {
-                Image(systemName: "square.and.arrow.up")
+                if isExporting {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Image(systemName: "square.and.arrow.up")
+                }
             }
             .buttonStyle(.borderedProminent)
+            .disabled(isExporting)
             .help("Export PDF with notes")
         }
         .padding(.horizontal, 10)
@@ -329,14 +335,12 @@ struct ContentView: View {
     private var pageMenu: some View {
         Menu {
             Button {
-                templateTarget = .beforeCurrent
-                showTemplatePicker = true
+                activeTemplateTarget = .beforeCurrent
             } label: {
                 Label("Insert page before current", systemImage: "arrow.up.to.line")
             }
             Button {
-                templateTarget = .afterCurrent
-                showTemplatePicker = true
+                activeTemplateTarget = .afterCurrent
             } label: {
                 Label("Insert page after current", systemImage: "arrow.down.to.line")
             }
@@ -436,8 +440,7 @@ struct ContentView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 Button {
-                    templateTarget = .newNotebook
-                    showTemplatePicker = true
+                    activeTemplateTarget = .newNotebook
                 } label: {
                     Label("New Blank Notebook", systemImage: "doc.plaintext")
                 }
@@ -616,8 +619,8 @@ struct ContentView: View {
         }
     }
 
-    private func handleTemplate(_ style: PageStyle, _ size: PageSizeOption) {
-        switch templateTarget {
+    private func handleTemplate(target: TemplateTarget, style: PageStyle, size: PageSizeOption) {
+        switch target {
         case .newNotebook:
             createNotebook(style: style, size: size)
         case .beforeCurrent:
@@ -651,7 +654,8 @@ struct ContentView: View {
     // MARK: - Export
 
     private func exportPDF() {
-        guard hasDocument else { return }
+        guard hasDocument, !isExporting else { return }
+        isExporting = true
         coordinator.flushSave()
         let ink = coordinator.ink
         let source = documentURL
@@ -663,11 +667,12 @@ struct ContentView: View {
             do {
                 let out = try PDFExporter.export(source: source, title: title, slots: slots, ink: ink)
                 DispatchQueue.main.async {
-                    exportURL = out
-                    showShare = true
+                    isExporting = false
+                    exportedPDF = ExportedPDF(url: out)
                 }
             } catch {
                 DispatchQueue.main.async {
+                    isExporting = false
                     presentError(title: "Export failed", message: error.localizedDescription)
                 }
             }
