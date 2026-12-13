@@ -199,3 +199,40 @@ fn ffi_smoke_and_null_safety() {
     let missing = CString::new(temp_path("missing").to_str().unwrap()).unwrap();
     assert!(prink_load(missing.as_ptr()).is_null());
 }
+
+#[test]
+fn small_stroke_shape_preserved_by_finalize() {
+    // A tiny zigzag (smaller than the smoothing gate): finalize must not
+    // Chaikin it (which would grow 5 points to 9 and shrink the corners).
+    let mut doc = InkDocument::new();
+    let id = doc.begin_stroke(0, 0xFF000000, 3.0, 1.0, 0);
+    let xs = vec![0.0, 12.0, 0.0, 12.0, 0.0];
+    let ys = vec![0.0, 10.0, 20.0, 30.0, 40.0];
+    let ps = vec![0.6; 5];
+    let ts = vec![0u32, 10, 20, 30, 40];
+    doc.extend_stroke(id, &xs, &ys, &ps, &ts).unwrap();
+    let n = doc.finalize_stroke(id, 0.01).unwrap();
+    assert_eq!(n, 5);
+    let s = doc.get(id).unwrap();
+    assert_eq!(s.points.x, xs);
+}
+
+#[test]
+fn light_pressure_stays_visible() {
+    // Very light pressure must still produce a clearly visible width.
+    let mut doc = InkDocument::new();
+    let id = doc.begin_stroke(0, 0xFF000000, 4.0, 1.0, 0);
+    let xs: Vec<f32> = (0..50).map(|i| i as f32 * 3.0).collect();
+    let ys: Vec<f32> = vec![20.0; 50];
+    let ps: Vec<f32> = vec![0.05; 50];
+    let ts: Vec<u32> = (0..50).map(|i| i as u32 * 8).collect();
+    doc.extend_stroke(id, &xs, &ys, &ps, &ts).unwrap();
+    doc.finalize_stroke(id, 0.5).unwrap();
+    let s = doc.get(id).unwrap();
+    assert!(!s.points.width.is_empty());
+    assert!(
+        s.points.width.iter().all(|w| *w >= 4.0 * 0.18),
+        "light-pressure widths too thin: {:?}",
+        &s.points.width[..s.points.width.len().min(5)]
+    );
+}

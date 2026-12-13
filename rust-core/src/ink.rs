@@ -344,8 +344,22 @@ impl InkDocument {
         if stroke.deleted {
             return Some(0);
         }
-        if stroke.points.len() >= 5 {
-            smooth_points(&mut stroke.points);
+        // Chaikin-smooth only substantial strokes. Small strokes (dots,
+        // letterforms, short ticks) keep their exact shape — smoothing
+        // them visibly shrinks corners and loops and feels unresponsive.
+        if stroke.points.len() >= 20 {
+            let (mut minx, mut miny) = (f32::INFINITY, f32::INFINITY);
+            let (mut maxx, mut maxy) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for i in 0..stroke.points.len() {
+                let (x, y) = (stroke.points.x[i], stroke.points.y[i]);
+                if x < minx { minx = x; }
+                if y < miny { miny = y; }
+                if x > maxx { maxx = x; }
+                if y > maxy { maxy = y; }
+            }
+            if maxx - minx >= 80.0 || maxy - miny >= 80.0 {
+                smooth_points(&mut stroke.points);
+            }
         }
         simplify_points(stroke, eps);
         recompute_widths(stroke);
@@ -623,8 +637,12 @@ fn provisional_width(
 fn width_from_pressure_velocity(base: f32, pressure: f32, velocity_pt_per_sec: f32) -> f32 {
     // Fast movement thins the line (brush-like), slow movement fattens it.
     let speed_factor = 0.45 + 0.55 / (1.0 + velocity_pt_per_sec / 700.0);
-    let pressure_factor = 0.25 + 0.95 * pressure.clamp(0.0, 1.0);
-    (base * pressure_factor * speed_factor).clamp(base * 0.12, base * 1.6).max(0.3)
+    // Perceptual pressure curve: Pencil force is small for light touches,
+    // so boost the low end (p^0.7) and keep a higher floor — light strokes
+    // stay clearly visible instead of nearly disappearing.
+    let p = pressure.clamp(0.0, 1.0);
+    let pressure_factor = 0.35 + 0.85 * p.powf(0.7);
+    (base * pressure_factor * speed_factor).clamp(base * 0.2, base * 1.7).max(0.35)
 }
 
 fn smooth_points(pts: &mut StrokePoints) {

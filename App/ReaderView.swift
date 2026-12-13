@@ -470,9 +470,33 @@ final class InkCanvasView: UIView {
     var pageKey: UInt32 = 0
 
     private var strokeLayers: [UInt64: CAShapeLayer] = [:]
-    private var liveLayer: CAShapeLayer?
-    private var livePath = CGMutablePath()
     private var predictedLayer: CAShapeLayer?
+
+    /// One incrementally-drawn piece of the live stroke. Live ink is
+    /// painted in `draw(_:)` into only the dirty rect of each new segment —
+    /// no whole-path copies and no full-page layer re-rasterisation per
+    /// touch event, which is where the previous live layer lost frames.
+    private enum LiveSegment {
+        case dot(center: CGPoint, width: CGFloat)
+        case quad(from: CGPoint, control: CGPoint, to: CGPoint, width: CGFloat)
+
+        var bounds: CGRect {
+            switch self {
+            case .dot(let center, let width):
+                return CGRect(x: center.x - width / 2, y: center.y - width / 2, width: width, height: width)
+            case .quad(let from, let control, let to, let width):
+                let minX = min(from.x, min(control.x, to.x)) - width / 2
+                let minY = min(from.y, min(control.y, to.y)) - width / 2
+                let maxX = max(from.x, max(control.x, to.x)) + width / 2
+                let maxY = max(from.y, max(control.y, to.y)) + width / 2
+                return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+            }
+        }
+    }
+
+    private var liveSegments: [LiveSegment] = []
+    private var liveColor: UIColor = .red
+    private var liveBaseWidth: CGFloat = 3
 
     private var activeTouch: UITouch?
     private var activeStrokeID: UInt64 = 0
@@ -525,8 +549,33 @@ final class InkCanvasView: UIView {
         displayContentsScale = s
         layer.contentsScale = s
         for l in strokeLayers.values { l.contentsScale = s }
-        liveLayer?.contentsScale = s
         predictedLayer?.contentsScale = s
+        if !liveSegments.isEmpty { setNeedsDisplay() }
+    }
+
+    /// Paints only the live segments intersecting the dirty rect. Each new
+    /// touch batch invalidates just its own bounding box, so the cost per
+    /// event is O(new ink), not O(whole stroke / whole page).
+    override func draw(_ rect: CGRect) {
+        guard let context = UIGraphicsGetCurrentContext(), !liveSegments.isEmpty else { return }
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
+        for segment in liveSegments where segment.bounds.intersects(rect) {
+            switch segment {
+            case .dot(let center, let width):
+                context.setFillColor(liveColor.cgColor)
+                let r = width / 2
+                context.fillEllipse(in: CGRect(x: center.x - r, y: center.y - r, width: width, height: width))
+            case .quad(let from, let control, let to, let width):
+                let path = CGMutablePath()
+                path.move(to: from)
+                path.addQuadCurve(to: to, control: control)
+                context.addPath(path)
+                context.setStrokeColor(liveColor.cgColor)
+                context.setLineWidth(width)
+                context.strokePath()
+            }
+        }
     }
 
     // MARK: Touches
@@ -563,14 +612,13 @@ final class InkCanvasView: UIView {
 
         sendSamples([(touch, loc)], strokeID: id)
 
-        let live = makeStrokeLayer(color: color.withAlphaComponent(CGFloat(coordinator.penOpacity) * 0.9), lineWidth: CGFloat(coordinator.penWidth))
-        livePath = CGMutablePath()
-        livePath.move(to: loc)
+        liveColor = color.withAlphaComponent(CGFloat(coordinator.penOpacity) * 0.92)
+        liveBaseWidth = CGFloat(coordinator.penWidth)
+        let startWidth = liveWidth(for: touch)
+        liveSegments = [.dot(center: loc, width: startWidth)]
         curveLastPoint = loc
         curveLastMidpoint = nil
-        live.path = livePath.copy(using: nil)
-        layer.addSublayer(live)
-        liveLayer = live
+        setNeedsDisplay(liveSegments[0].bounds.insetBy(dx: -2, dy: -2))
 
         let preview = makeStrokeLayer(color: color.withAlphaComponent(CGFloat(coordinator.penOpacity) * 0.45), lineWidth: CGFloat(coordinator.penWidth))
         preview.isHidden = true
@@ -598,45 +646,47 @@ final class InkCanvasView: UIView {
             samples.append((touch, loc))
         }
         sendSamples(samples, strokeID: activeStrokeID)
-        // Midpoint-quadratic smoothing: curve through the midpoint of each
-        // segment pair with the sample as control point. Visually smooth
-        // live ink at zero extra cost (one quad per sample, same as lines).
-        for (_, p) in samples {
+        // Midpoint-quadratic segments, appended incrementally and painted
+        // via dirty-rect draws (see draw(_:)). Width follows each sample's
+        // pressure so light/heavy strokes are visible *while* writing.
+        var dirty: CGRect = .null
+        for (sampleTouch, p) in samples {
+            let w = liveWidth(for: sampleTouch)
             if let last = curveLastPoint {
                 let mid = CGPoint(x: (last.x + p.x) / 2, y: (last.y + p.y) / 2)
-                if curveLastMidpoint != nil {
-                    livePath.addQuadCurve(to: mid, control: last)
+                if let lastMid = curveLastMidpoint {
+                    let segment = LiveSegment.quad(from: lastMid, control: last, to: mid, width: w)
+                    liveSegments.append(segment)
+                    dirty = dirty.union(segment.bounds)
                 }
                 curveLastMidpoint = mid
             } else {
-                livePath.move(to: p)
+                let segment = LiveSegment.dot(center: p, width: w)
+                liveSegments.append(segment)
+                dirty = dirty.union(segment.bounds)
             }
             curveLastPoint = p
             lastCommittedPoint = p
         }
-        liveLayer?.path = livePath.copy(using: nil)
+        if !dirty.isNull {
+            setNeedsDisplay(dirty.insetBy(dx: -2, dy: -2))
+        }
 
-        // Preview the predicted tail (smoothed in Rust, never stored).
+        // Preview the predicted tail. Raw predicted points are the most
+        // responsive option — hardware prediction is already smooth, and
+        // smoothing the tail only adds visible lag at direction changes.
+        // The preview layer is framed to the tail's tiny bounding box, so
+        // re-rasterising it each event is cheap.
         if let predicted = event?.predictedTouches(for: touch), !predicted.isEmpty {
-            var px: [Float] = [Float(lastCommittedPoint.x)]
-            var py: [Float] = [Float(lastCommittedPoint.y)]
-            for t in predicted {
-                let p = t.location(in: self)
-                px.append(Float(p.x))
-                py.append(Float(p.y))
-            }
-            let zoom = coordinator.readerView?.zoomScale ?? 1.0
-            let epsilon = Float(0.8 / max(zoom * UIScreen.main.scale, 1.0))
-            let smoothed = RustInkDocument.smoothPreview(xs: px, ys: py, epsilon: epsilon)
             let path = CGMutablePath()
-            if let f = smoothed.xs.first {
-                path.move(to: CGPoint(x: CGFloat(f), y: CGFloat(smoothed.ys[0])))
-                for i in 1..<min(smoothed.xs.count, smoothed.ys.count) {
-                    path.addLine(to: CGPoint(x: CGFloat(smoothed.xs[i]), y: CGFloat(smoothed.ys[i])))
-                }
+            path.move(to: lastCommittedPoint)
+            for t in predicted {
+                path.addLine(to: t.location(in: self))
             }
-            predictedLayer?.path = path
-            predictedLayer?.isHidden = false
+            if let lastPredicted = predicted.last {
+                predictedLayer?.lineWidth = liveWidth(for: lastPredicted)
+            }
+            updatePredictedLayer(path: path)
         } else {
             predictedLayer?.isHidden = true
         }
@@ -657,7 +707,6 @@ final class InkCanvasView: UIView {
             let epsilon = Float(0.8 / max(zoom * UIScreen.main.scale, 1.0))
             coordinator.ink.finalizeStroke(id: activeStrokeID, epsilon: epsilon)
 
-            liveLayer?.removeFromSuperlayer()
             predictedLayer?.removeFromSuperlayer()
             if let data = coordinator.ink.strokeData(id: activeStrokeID) {
                 let layer = makeCommittedLayer(data)
@@ -675,7 +724,6 @@ final class InkCanvasView: UIView {
         if activeStrokeID != 0 {
             coordinator?.ink.cancelStroke(id: activeStrokeID)
         }
-        liveLayer?.removeFromSuperlayer()
         predictedLayer?.removeFromSuperlayer()
         clearLiveState()
     }
@@ -687,9 +735,13 @@ final class InkCanvasView: UIView {
         }
         activeTouch = nil
         activeStrokeID = 0
-        liveLayer = nil
         predictedLayer = nil
-        livePath = CGMutablePath()
+        if !liveSegments.isEmpty {
+            var rect: CGRect = .null
+            for segment in liveSegments { rect = rect.union(segment.bounds) }
+            liveSegments.removeAll()
+            if !rect.isNull { setNeedsDisplay(rect.insetBy(dx: -2, dy: -2)) }
+        }
         curveLastPoint = nil
         curveLastMidpoint = nil
     }
@@ -727,6 +779,38 @@ final class InkCanvasView: UIView {
             pressure *= 1.0 + flatness * 0.35
         }
         return min(1.0, pressure)
+    }
+
+    /// Live width from instantaneous pressure (mirrors the Rust final
+    /// width model closely enough that pen-up doesn't visibly change the
+    /// stroke, while light/heavy pressure shows immediately).
+    private func liveWidth(for touch: UITouch) -> CGFloat {
+        let p = CGFloat(touchPressure(touch))
+        let w = liveBaseWidth * (0.30 + 0.95 * p)
+        return min(liveBaseWidth * 1.7, max(liveBaseWidth * 0.18, w))
+    }
+
+    /// Frames the predicted-preview layer to just the predicted tail's
+    /// bounding box (translated path), so updating it per event only
+    /// re-rasterises a few square millimetres instead of the whole page.
+    private func updatePredictedLayer(path: CGPath) {
+        guard let layer = predictedLayer else { return }
+        let pad = layer.lineWidth * 0.75 + 2
+        var rect = path.boundingBox.insetBy(dx: -pad, dy: -pad)
+        rect = rect.intersection(bounds)
+        if rect.isNull || rect.isEmpty {
+            layer.isHidden = true
+            return
+        }
+        let transform = CGAffineTransform(translationX: -rect.origin.x, y: -rect.origin.y)
+        let shifted = CGMutablePath()
+        shifted.addPath(path, transform: transform)
+        layer.path = shifted
+        layer.bounds = CGRect(origin: .zero, size: rect.size)
+        layer.anchorPoint = CGPoint(x: 0, y: 0)
+        layer.position = rect.origin
+        layer.contentsScale = displayContentsScale
+        layer.isHidden = false
     }
 
     private func sendSamples(_ samples: [(UITouch, CGPoint)], strokeID: UInt64) {
