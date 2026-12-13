@@ -295,7 +295,7 @@ final class FastReaderScrollView: UIScrollView {
         let target = CGSize(width: max(1, (sizePt.width * renderScale).rounded()),
                             height: max(1, (sizePt.height * renderScale).rounded()))
         renderQueue.async { [weak self] in
-            guard let image = page.thumbnail(of: target, for: .cropBox) else { return }
+            let image = page.thumbnail(of: target, for: .cropBox)
             self?.imageCache.setObject(image, forKey: key, cost: Int(target.width * target.height * 4))
             DispatchQueue.main.async { [weak self] in
                 guard let self, let current = self.pageViews[idx], current === pv,
