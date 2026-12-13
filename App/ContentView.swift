@@ -9,6 +9,7 @@ struct LibraryNotebook: Identifiable {
 }
 
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var coordinator = InkCoordinator()
     @State private var documentURL: URL?
     @State private var notebookFolder: URL?
@@ -17,10 +18,13 @@ struct ContentView: View {
     @State private var showImporter = false
     @State private var showTemplatePicker = false
     @State private var showPenSettings = false
+    @State private var showRenameAlert = false
+    @State private var renameDraft = ""
     @State private var templateTarget: TemplateTarget = .newNotebook
     @State private var exportURL: URL?
     @State private var showShare = false
-    @State private var exportError: String?
+    @State private var alertTitle = "Error"
+    @State private var alertMessage: String?
 
     private var hasDocument: Bool { documentURL != nil || notebookFolder != nil }
 
@@ -40,7 +44,11 @@ struct ContentView: View {
                 Divider()
                 Group {
                     if hasDocument {
-                        ReaderView(documentURL: documentURL, coordinator: coordinator)
+                        ReaderView(
+                            documentID: coordinator.documentID,
+                            documentURL: documentURL,
+                            coordinator: coordinator
+                        )
                     } else {
                         libraryView
                     }
@@ -52,7 +60,17 @@ struct ContentView: View {
                 case .success(let urls):
                     if let url = urls.first { importPDF(url) }
                 case .failure(let error):
-                    exportError = error.localizedDescription
+                    presentError(title: "Import failed", message: error.localizedDescription)
+                }
+            }
+            .onOpenURL { url in
+                if url.pathExtension.lowercased() == "pdf" {
+                    importPDF(url)
+                }
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .inactive || newPhase == .background {
+                    coordinator.flushSave()
                 }
             }
             .sheet(isPresented: $showShare) {
@@ -65,16 +83,29 @@ struct ContentView: View {
                     handleTemplate(style, size)
                 }
             }
-            .alert("Export failed", isPresented: Binding(
-                get: { exportError != nil },
-                set: { if !$0 { exportError = nil } }
+            .alert(alertTitle, isPresented: Binding(
+                get: { alertMessage != nil },
+                set: { if !$0 { alertMessage = nil } }
             )) {
-                Button("OK", role: .cancel) { exportError = nil }
+                Button("OK", role: .cancel) { alertMessage = nil }
             } message: {
-                Text(exportError ?? "")
+                Text(alertMessage ?? "")
+            }
+            .alert("Rename Notebook", isPresented: $showRenameAlert) {
+                TextField("Title", text: $renameDraft)
+                Button("Cancel", role: .cancel) {}
+                Button("Save") {
+                    coordinator.renameCurrentDocument(to: renameDraft)
+                    refreshLibrary()
+                }
             }
             .onAppear { refreshLibrary() }
         }
+    }
+
+    private func presentError(title: String, message: String) {
+        alertTitle = title
+        alertMessage = message
     }
 
     // MARK: - Top menu bar (always visible, part of the layout — not an overlay)
@@ -108,42 +139,39 @@ struct ContentView: View {
     }
 
     private var topMenuFull: some View {
-        HStack(spacing: 10) {
-            Button { showImporter = true } label: {
-                Label("Open PDF", systemImage: "folder")
+        HStack(spacing: 8) {
+            Button { returnToLibrary() } label: {
+                Label("Library", systemImage: "chevron.left")
             }
             .buttonStyle(.bordered)
+            .help("Back to Library")
 
-            Text(coordinator.documentTitle ?? "")
-                .font(.headline)
-                .lineLimit(1)
-                .frame(maxWidth: 170, alignment: .leading)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(coordinator.documentTitle ?? "")
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                if coordinator.totalPages > 0 {
+                    Text("Page \(coordinator.currentPageIndex + 1) of \(coordinator.totalPages)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+            }
+            .frame(maxWidth: 155, alignment: .leading)
 
             toolPicker
+            quickSwatches
             ColorPicker("Ink color", selection: $coordinator.inkColor, supportsOpacity: false)
                 .labelsHidden()
             penSettingsButton
             fingerToggle
             pageMenu
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
 
             undoRedoButtons
             zoomButtons
-
-            Menu {
-                Button(role: .destructive) { coordinator.clearCurrentPage() } label: {
-                    Label("Clear notes on current page", systemImage: "trash")
-                }
-                if notebookFolder != nil {
-                    Button(role: .destructive) { deleteCurrentNotebook() } label: {
-                        Label("Delete this notebook", systemImage: "note.text.badge.minus")
-                    }
-                }
-            } label: {
-                Image(systemName: "ellipsis.circle")
-            }
-            .buttonStyle(.bordered)
+            moreMenu
 
             Button { exportPDF() } label: {
                 Label("Export", systemImage: "square.and.arrow.up")
@@ -155,12 +183,13 @@ struct ContentView: View {
     }
 
     private var topMenuCompact: some View {
-        HStack(spacing: 8) {
-            Button { showImporter = true } label: {
-                Image(systemName: "folder")
+        HStack(spacing: 6) {
+            Button { returnToLibrary() } label: {
+                Image(systemName: "chevron.left")
             }
             .buttonStyle(.bordered)
-            .help("Open PDF")
+            .help("Back to Library")
+            .accessibilityLabel("Back to Library")
 
             toolPicker
             ColorPicker("Ink color", selection: $coordinator.inkColor, supportsOpacity: false)
@@ -168,9 +197,16 @@ struct ContentView: View {
             penSettingsButton
             pageMenu
 
+            if coordinator.totalPages > 0 {
+                Text("\(coordinator.currentPageIndex + 1)/\(coordinator.totalPages)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
             Spacer(minLength: 4)
 
             undoRedoButtons
+            moreMenu
 
             Button { exportPDF() } label: {
                 Image(systemName: "square.and.arrow.up")
@@ -189,7 +225,35 @@ struct ContentView: View {
             }
         }
         .pickerStyle(.segmented)
-        .frame(width: 215)
+        .frame(width: 210)
+    }
+
+    private var quickSwatches: some View {
+        HStack(spacing: 5) {
+            ForEach(InkPreset.defaults) { preset in
+                Button {
+                    coordinator.applyPreset(preset)
+                } label: {
+                    ZStack {
+                        Circle()
+                            .fill(preset.color.opacity(preset.isHighlighter ? 0.55 : 1.0))
+                            .frame(width: 22, height: 22)
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(Color.primary.opacity(0.25), lineWidth: 1)
+                            )
+                        if preset.isHighlighter {
+                            Image(systemName: "highlighter")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(.black.opacity(0.75))
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .help(preset.name)
+                .accessibilityLabel(preset.name)
+            }
+        }
     }
 
     private var penSettingsButton: some View {
@@ -197,31 +261,58 @@ struct ContentView: View {
             Image(systemName: "slider.horizontal.3")
         }
         .buttonStyle(.bordered)
-        .help("Pen width and opacity")
+        .help("Pen width, presets, and opacity")
         .accessibilityLabel("Pen settings")
         .popover(isPresented: $showPenSettings) {
             VStack(alignment: .leading, spacing: 14) {
-                Text("Pen settings")
+                Text("Pen & Highlighter")
                     .font(.headline)
-                LabeledContent("Width") {
-                    Slider(value: $coordinator.penWidth, in: 0.8...10.0)
-                        .frame(width: 180)
-                        .disabled(coordinator.tool != .pen)
+
+                HStack(spacing: 10) {
+                    ForEach(InkPreset.defaults) { preset in
+                        Button {
+                            coordinator.applyPreset(preset)
+                        } label: {
+                            VStack(spacing: 4) {
+                                ZStack {
+                                    Circle()
+                                        .fill(preset.color.opacity(preset.isHighlighter ? 0.55 : 1.0))
+                                        .frame(width: 28, height: 28)
+                                        .overlay(Circle().strokeBorder(Color.primary.opacity(0.25), lineWidth: 1))
+                                    if preset.isHighlighter {
+                                        Image(systemName: "highlighter")
+                                            .font(.caption2.bold())
+                                            .foregroundStyle(.black.opacity(0.8))
+                                    }
+                                }
+                                Text(preset.name)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                LabeledContent("Opacity") {
+
+                Divider()
+
+                LabeledContent("Width (\(String(format: "%.1f", coordinator.penWidth)) pt)") {
+                    Slider(value: $coordinator.penWidth, in: 0.8...18.0)
+                        .frame(width: 160)
+                }
+                LabeledContent("Opacity (\(Int((coordinator.penOpacity * 100).rounded()))%)") {
                     Slider(value: $coordinator.penOpacity, in: 0.15...1.0)
-                        .frame(width: 180)
-                        .disabled(coordinator.tool != .pen)
+                        .frame(width: 160)
                 }
                 Toggle(isOn: $coordinator.allowFingerDrawing) {
-                    Label("Draw with finger (off = finger scrolls)", systemImage: "hand.draw")
+                    Label("Draw with finger (2 fingers scroll)", systemImage: "hand.draw")
                 }
-                Text("The pencil always writes in Pen mode. Double-tap the pencil to switch pen/eraser.")
+                Text("Apple Pencil writes in Pen mode while 1 finger scrolls. Double-tap Pencil to toggle Pen/Eraser.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
             .padding(16)
-            .frame(width: 300)
+            .frame(width: 330)
         }
     }
 
@@ -232,7 +323,7 @@ struct ContentView: View {
         .toggleStyle(.switch)
         .labelsHidden()
         .accessibilityLabel("Draw with finger")
-        .help("Draw with finger (when off: finger scrolls, pencil draws)")
+        .help("Draw with finger (off: 1 finger scrolls; on: 1 finger draws, 2 fingers scroll)")
     }
 
     private var pageMenu: some View {
@@ -264,8 +355,48 @@ struct ContentView: View {
         .accessibilityLabel("Pages menu")
     }
 
+    private var moreMenu: some View {
+        Menu {
+            Button { showImporter = true } label: {
+                Label("Import another PDF…", systemImage: "folder")
+            }
+            Divider()
+            Button { coordinator.readerView?.zoom(by: 1.3) } label: {
+                Label("Zoom in", systemImage: "plus.magnifyingglass")
+            }
+            Button { coordinator.readerView?.zoom(by: 1 / 1.3) } label: {
+                Label("Zoom out", systemImage: "minus.magnifyingglass")
+            }
+            Button { coordinator.readerView?.zoomToFit() } label: {
+                Label("Fit page width", systemImage: "arrow.up.left.and.arrow.down.right")
+            }
+            if notebookFolder != nil {
+                Divider()
+                Button {
+                    renameDraft = coordinator.documentTitle ?? ""
+                    showRenameAlert = true
+                } label: {
+                    Label("Rename notebook…", systemImage: "pencil")
+                }
+            }
+            Divider()
+            Button(role: .destructive) { coordinator.clearCurrentPage() } label: {
+                Label("Clear notes on current page", systemImage: "trash")
+            }
+            if notebookFolder != nil {
+                Button(role: .destructive) { deleteCurrentNotebook() } label: {
+                    Label("Delete this notebook", systemImage: "note.text.badge.minus")
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
+        .buttonStyle(.bordered)
+        .accessibilityLabel("More actions")
+    }
+
     private var undoRedoButtons: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Button { coordinator.undo() } label: { Image(systemName: "arrow.uturn.backward") }
                 .disabled(!coordinator.canUndo)
                 .help("Undo")
@@ -277,7 +408,7 @@ struct ContentView: View {
     }
 
     private var zoomButtons: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Button { coordinator.readerView?.zoom(by: 1.3) } label: { Image(systemName: "plus.magnifyingglass") }
                 .help("Zoom in")
             Button { coordinator.readerView?.zoom(by: 1 / 1.3) } label: { Image(systemName: "minus.magnifyingglass") }
@@ -299,17 +430,19 @@ struct ContentView: View {
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: 480)
-            Button { showImporter = true } label: {
-                Label("Open PDF", systemImage: "folder")
+            HStack(spacing: 12) {
+                Button { showImporter = true } label: {
+                    Label("Open PDF", systemImage: "folder")
+                }
+                .buttonStyle(.borderedProminent)
+                Button {
+                    templateTarget = .newNotebook
+                    showTemplatePicker = true
+                } label: {
+                    Label("New Blank Notebook", systemImage: "doc.plaintext")
+                }
+                .buttonStyle(.bordered)
             }
-            .buttonStyle(.borderedProminent)
-            Button {
-                templateTarget = .newNotebook
-                showTemplatePicker = true
-            } label: {
-                Label("Start with a blank page", systemImage: "doc.plaintext")
-            }
-            .buttonStyle(.bordered)
 
             if !libraryNotebooks.isEmpty {
                 Divider().frame(maxWidth: 520)
@@ -365,6 +498,13 @@ struct ContentView: View {
 
     // MARK: - Library handling
 
+    private func returnToLibrary() {
+        coordinator.closeDocument()
+        documentURL = nil
+        notebookFolder = nil
+        refreshLibrary()
+    }
+
     private func libraryDirectory() -> URL {
         let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         return base.appendingPathComponent("PDFs", isDirectory: true)
@@ -390,7 +530,7 @@ struct ContentView: View {
                 if url.pathExtension.lowercased() == "pdf" { found.append(url) }
             }
         }
-        libraryItems = found.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        libraryItems = found.sorted { $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending }
 
         var notebooks: [LibraryNotebook] = []
         if let enumerator = FileManager.default.enumerator(at: notebooksDirectory(), includingPropertiesForKeys: nil) {
@@ -403,7 +543,7 @@ struct ContentView: View {
                 notebooks.append(LibraryNotebook(url: url, title: title))
             }
         }
-        libraryNotebooks = notebooks.sorted { $0.title < $1.title }
+        libraryNotebooks = notebooks.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
     }
 
     private func importPDF(_ source: URL) {
@@ -421,7 +561,7 @@ struct ContentView: View {
             openExisting(destination)
             refreshLibrary()
         } catch {
-            exportError = error.localizedDescription
+            presentError(title: "Import failed", message: error.localizedDescription)
         }
     }
 
@@ -448,6 +588,12 @@ struct ContentView: View {
         notebookFolder = folder
     }
 
+    private func defaultNotebookTitle() -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MMM d, HH:mm"
+        return "Notebook — \(formatter.string(from: Date()))"
+    }
+
     private func createNotebook(style: PageStyle, size: PageSizeOption) {
         do {
             let fm = FileManager.default
@@ -459,14 +605,14 @@ struct ContentView: View {
                 pdfURL: nil,
                 sidecarURL: folder.appendingPathComponent("notebook.ink"),
                 manifestURL: folder.appendingPathComponent("notebook.pages.json"),
-                title: "Untitled notebook",
+                title: defaultNotebookTitle(),
                 initialSlots: [first]
             )
             documentURL = nil
             notebookFolder = folder
             refreshLibrary()
         } catch {
-            exportError = error.localizedDescription
+            presentError(title: "Could not create notebook", message: error.localizedDescription)
         }
     }
 
@@ -506,21 +652,23 @@ struct ContentView: View {
 
     private func exportPDF() {
         guard hasDocument else { return }
+        coordinator.flushSave()
         let ink = coordinator.ink
         let source = documentURL
+        let title = coordinator.documentTitle
         let slots = coordinator.slots
         // Flattening large files happens off the main thread; the Rust
         // document is mutex-protected so concurrent reads are safe.
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let out = try PDFExporter.export(source: source, slots: slots, ink: ink)
+                let out = try PDFExporter.export(source: source, title: title, slots: slots, ink: ink)
                 DispatchQueue.main.async {
                     exportURL = out
                     showShare = true
                 }
             } catch {
                 DispatchQueue.main.async {
-                    exportError = error.localizedDescription
+                    presentError(title: "Export failed", message: error.localizedDescription)
                 }
             }
         }

@@ -19,11 +19,13 @@
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ink::{InkDocument, Stroke, StrokePoints, MAX_POINTS_PER_STROKE};
 
 const MAGIC: &[u8; 8] = b"PRINK001";
 const MAX_STROKES: usize = 1_000_000;
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
 pub enum StorageError {
@@ -158,9 +160,33 @@ impl InkDocument {
             if !base_width.is_finite() || base_width <= 0.0 {
                 return Err(StorageError::InvalidData("bad base width"));
             }
-            if x.iter().any(|v| !v.is_finite()) || y.iter().any(|v| !v.is_finite()) {
+            if x.iter().any(|v| !v.is_finite())
+                || y.iter().any(|v| !v.is_finite())
+                || pressure.iter().any(|v| !v.is_finite())
+                || width.iter().any(|v| !v.is_finite() || *v < 0.0)
+            {
                 return Err(StorageError::InvalidData("non-finite point"));
             }
+            let bounds = if bounds.0.is_finite()
+                && bounds.1.is_finite()
+                && bounds.2.is_finite()
+                && bounds.3.is_finite()
+            {
+                bounds
+            } else {
+                let mut minx = f32::INFINITY;
+                let mut miny = f32::INFINITY;
+                let mut maxx = f32::NEG_INFINITY;
+                let mut maxy = f32::NEG_INFINITY;
+                for i in 0..n {
+                    let hw = width[i] * 0.5;
+                    minx = minx.min(x[i] - hw);
+                    miny = miny.min(y[i] - hw);
+                    maxx = maxx.max(x[i] + hw);
+                    maxy = maxy.max(y[i] + hw);
+                }
+                (minx, miny, maxx, maxy)
+            };
             max_id = max_id.max(id);
             let max_width = width.iter().copied().fold(0.0f32, f32::max);
             doc.insert_loaded(Stroke {
@@ -179,17 +205,11 @@ impl InkDocument {
                 },
                 bounds,
                 max_width,
+                last_velocity: 0.0,
                 deleted: false,
             });
         }
-        if next_id > doc.next_id() {
-            // insert_loaded advanced next_id to max_id+1; honour the header
-            // by inserting once more is wasteful — instead rebuild via a
-            // fresh doc is unnecessary: ids only need uniqueness, and
-            // max_id+1 already guarantees it. Keep header value if larger by
-            // re-seeding through a dummy below is avoided deliberately.
-            let _ = next_id; // uniqueness guaranteed by max_id tracking
-        }
+        doc.bump_next_id(next_id);
         doc.compact();
         Ok(doc)
     }
@@ -206,12 +226,14 @@ impl InkDocument {
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        "{}.tmp{}",
+        "{}.tmp{}.{}",
         path.file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "prink".to_string()),
-        std::process::id()
+        std::process::id(),
+        seq
     );
     let mut tmp_path = path.to_path_buf();
     tmp_path.set_file_name(tmp_name);

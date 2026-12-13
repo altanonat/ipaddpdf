@@ -8,6 +8,24 @@ enum InkTool: String, CaseIterable {
     case eraser = "Eraser"
 }
 
+/// Quick one-tap writing presets for Apple Pencil.
+struct InkPreset: Identifiable {
+    let id: String
+    let name: String
+    let color: Color
+    let width: Double
+    let opacity: Double
+    let isHighlighter: Bool
+
+    static let defaults: [InkPreset] = [
+        InkPreset(id: "black", name: "Black", color: Color(uiColor: .black), width: 2.5, opacity: 1.0, isHighlighter: false),
+        InkPreset(id: "blue", name: "Blue", color: Color(red: 0.08, green: 0.36, blue: 0.88), width: 2.5, opacity: 1.0, isHighlighter: false),
+        InkPreset(id: "red", name: "Red", color: Color(red: 0.86, green: 0.14, blue: 0.16), width: 2.5, opacity: 1.0, isHighlighter: false),
+        InkPreset(id: "green", name: "Green", color: Color(red: 0.10, green: 0.58, blue: 0.28), width: 2.5, opacity: 1.0, isHighlighter: false),
+        InkPreset(id: "highlighter", name: "Highlight", color: Color(red: 1.0, green: 0.88, blue: 0.12), width: 14.0, opacity: 0.35, isHighlighter: true)
+    ]
+}
+
 /// Owns the Rust ink document and all drawing settings. Pencil settings
 /// (colour, width, opacity, finger-drawing) persist in UserDefaults and
 /// are restored on launch — the last colour you picked is the colour you
@@ -37,7 +55,10 @@ final class InkCoordinator: ObservableObject {
         didSet { UserDefaults.standard.set(penOpacity, forKey: Keys.penOpacity) }
     }
     @Published var allowFingerDrawing = false {
-        didSet { UserDefaults.standard.set(allowFingerDrawing, forKey: Keys.allowFingerDrawing) }
+        didSet {
+            UserDefaults.standard.set(allowFingerDrawing, forKey: Keys.allowFingerDrawing)
+            readerView?.updateGestureArbitration()
+        }
     }
     /// Bumped after every mutation so toolbar enable-state refreshes.
     @Published var revision = 0
@@ -48,9 +69,14 @@ final class InkCoordinator: ObservableObject {
 
     // MARK: Notebook structure (PDF pages + blank pages)
 
+    /// Unique identifier bumped every time a document is opened so ReaderView
+    /// always reloads even when switching between two blank notebooks.
+    @Published private(set) var documentID = UUID()
     /// Ordered pages of the current document.
     @Published var slots: [PageSlot] = []
     @Published private(set) var documentTitle: String?
+    @Published private(set) var currentPageIndex: Int = 0
+    @Published private(set) var totalPages: Int = 0
     private(set) var manifestURL: URL?
     private(set) var sourcePDFURL: URL?
     private var nextBlankKey: UInt32 = PageSlot.firstBlankKey
@@ -59,6 +85,7 @@ final class InkCoordinator: ObservableObject {
 
     private let saveQueue = DispatchQueue(label: "prink.save", qos: .utility)
     private var pendingSave: DispatchWorkItem?
+    private var hasUnsavedChanges = false
 
     var canUndo: Bool { ink.canUndo }
     var canRedo: Bool { ink.canRedo }
@@ -82,10 +109,12 @@ final class InkCoordinator: ObservableObject {
             inkColor = Color(restored)
         }
         if defaults.object(forKey: Keys.penWidth) != nil {
-            penWidth = defaults.double(forKey: Keys.penWidth)
+            let stored = defaults.double(forKey: Keys.penWidth)
+            penWidth = min(18.0, max(0.8, stored))
         }
         if defaults.object(forKey: Keys.penOpacity) != nil {
-            penOpacity = defaults.double(forKey: Keys.penOpacity)
+            let stored = defaults.double(forKey: Keys.penOpacity)
+            penOpacity = min(1.0, max(0.15, stored))
         }
         allowFingerDrawing = defaults.bool(forKey: Keys.allowFingerDrawing)
     }
@@ -100,20 +129,31 @@ final class InkCoordinator: ObservableObject {
         defaults.set(Double(a), forKey: Keys.colorAlpha)
     }
 
+    func applyPreset(_ preset: InkPreset) {
+        inkColor = preset.color
+        penWidth = preset.width
+        penOpacity = preset.opacity
+        tool = .pen
+    }
+
+    func updateCurrentPage(index: Int, total: Int) {
+        DispatchQueue.main.async {
+            if self.currentPageIndex != index { self.currentPageIndex = index }
+            if self.totalPages != total { self.totalPages = total }
+        }
+    }
+
     // MARK: - Document wiring
 
-    /// Point the coordinator at a new document: load its ink sidecar and
-    /// its page manifest. Documents without a manifest yet (older PDFs)
-    /// get a manifest derived from their PDF pages, so existing notes are
-    /// preserved untouched. `initialSlots` is used for brand-new blank
-    /// notebooks.
+    /// Point the coordinator at a new document: flushes any pending save from
+    /// the previous document, then loads the new ink sidecar and page manifest.
     func prepareDocument(pdfURL: URL?, sidecarURL: URL, manifestURL: URL,
                          title: String, initialSlots: [PageSlot] = []) {
+        flushSave()
         self.sidecarURL = sidecarURL
         self.manifestURL = manifestURL
         self.sourcePDFURL = pdfURL
         self.documentTitle = title
-        pendingSave?.cancel()
 
         if FileManager.default.fileExists(atPath: sidecarURL.path),
            let loaded = RustInkDocument(path: sidecarURL.path) {
@@ -139,20 +179,45 @@ final class InkCoordinator: ObservableObject {
             slots = []
             nextBlankKey = PageSlot.firstBlankKey
         }
+        currentPageIndex = 0
+        totalPages = slots.count
+        documentID = UUID()
         bump()
-        readerView?.reloadVisiblePages()
     }
 
-    /// Forget the current document entirely (used after deleting a notebook).
+    /// Flush pending ink and return to the library cleanly.
+    func closeDocument() {
+        flushSave()
+        clearDocumentState()
+    }
+
+    /// Forget the current document without saving (used after deleting a notebook).
     func clearDocument() {
+        pendingSave?.cancel()
+        pendingSave = nil
+        hasUnsavedChanges = false
+        clearDocumentState()
+    }
+
+    private func clearDocumentState() {
         slots = []
         documentTitle = nil
         manifestURL = nil
         sourcePDFURL = nil
         sidecarURL = nil
+        currentPageIndex = 0
+        totalPages = 0
         nextBlankKey = PageSlot.firstBlankKey
-        pendingSave?.cancel()
         ink = RustInkDocument()
+        documentID = UUID()
+        bump()
+    }
+
+    func renameCurrentDocument(to newTitle: String) {
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        documentTitle = trimmed
+        saveManifest()
         bump()
     }
 
@@ -181,6 +246,7 @@ final class InkCoordinator: ObservableObject {
         let current = readerView?.currentPageIndex ?? (before ? 0 : slots.count)
         let at = before ? current : current + 1
         slots.insert(slot, at: min(max(at, 0), slots.count))
+        totalPages = slots.count
         saveManifest()
         readerView?.applySlots(slots)
         bump()
@@ -192,6 +258,7 @@ final class InkCoordinator: ObservableObject {
         guard slots.count > 1, let idx = readerView?.currentPageIndex, slots.indices.contains(idx) else { return }
         let removed = slots.remove(at: idx)
         _ = ink.clearPage(removed.rustKey)
+        totalPages = slots.count
         saveManifest()
         readerView?.applySlots(slots)
         bump()
@@ -207,14 +274,35 @@ final class InkCoordinator: ObservableObject {
     func saveSoon() {
         pendingSave?.cancel()
         guard let url = sidecarURL else { return }
+        hasUnsavedChanges = true
         let doc = ink
-        let work = DispatchWorkItem { [doc] in
+        let work = DispatchWorkItem { [weak self, doc] in
             if !doc.save(to: url.path) {
                 print("[prink] save failed: \(doc.lastError())")
+            } else {
+                DispatchQueue.main.async {
+                    if self?.ink === doc { self?.hasUnsavedChanges = false }
+                }
             }
         }
         pendingSave = work
         saveQueue.asyncAfter(deadline: .now() + 0.6, execute: work)
+    }
+
+    /// Immediately writes any pending ink changes to disk synchronously on
+    /// `saveQueue`. Call before switching documents, returning to the library,
+    /// exporting, or entering the background.
+    func flushSave() {
+        pendingSave?.cancel()
+        pendingSave = nil
+        guard hasUnsavedChanges, let url = sidecarURL else { return }
+        let doc = ink
+        hasUnsavedChanges = false
+        saveQueue.sync {
+            if !doc.save(to: url.path) {
+                print("[prink] flush save failed: \(doc.lastError())")
+            }
+        }
     }
 
     func undo() {

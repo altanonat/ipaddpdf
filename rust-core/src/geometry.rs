@@ -101,6 +101,71 @@ pub fn simplify_rdp(xs: &[f32], ys: &[f32], epsilon: f32) -> Vec<usize> {
     (0..n).filter(|&i| keep[i]).collect()
 }
 
+/// Ramer–Douglas–Peucker simplification that also preserves points where
+/// stroke width deviates significantly from linear interpolation along the
+/// simplified segment (so straight pressure-modulated strokes keep their
+/// thickness profile).
+pub fn simplify_rdp_with_width(
+    xs: &[f32],
+    ys: &[f32],
+    widths: &[f32],
+    epsilon: f32,
+    width_epsilon: f32,
+) -> Vec<usize> {
+    let n = xs.len().min(ys.len()).min(widths.len());
+    if n <= 2 || epsilon <= 0.0 {
+        return (0..n).collect();
+    }
+    let w_eps = width_epsilon.max(0.05);
+    let mut keep = vec![false; n];
+    keep[0] = true;
+    keep[n - 1] = true;
+
+    let mut stack: Vec<(usize, usize)> = vec![(0, n - 1)];
+    while let Some((first, last)) = stack.pop() {
+        if last <= first + 1 {
+            continue;
+        }
+        let (x1, y1, w1) = (xs[first], ys[first], widths[first]);
+        let (x2, y2, w2) = (xs[last], ys[last], widths[last]);
+        let dx = x2 - x1;
+        let dy = y2 - y1;
+        let len_sq = dx * dx + dy * dy;
+        let len = len_sq.sqrt();
+        let span = (last - first) as f32;
+
+        let mut max_ratio = -1.0f32;
+        let mut max_idx = first;
+        for i in (first + 1)..last {
+            let geom_d = if len_sq > 0.0 {
+                ((ys[i] - y1) * dx - (xs[i] - x1) * dy).abs() / len
+            } else {
+                let px = xs[i] - x1;
+                let py = ys[i] - y1;
+                (px * px + py * py).sqrt()
+            };
+            let t = if len_sq > 0.0 {
+                (((xs[i] - x1) * dx + (ys[i] - y1) * dy) / len_sq).clamp(0.0, 1.0)
+            } else {
+                (i - first) as f32 / span
+            };
+            let expected_w = w1 + (w2 - w1) * t;
+            let width_d = (widths[i] - expected_w).abs();
+            let ratio = (geom_d / epsilon).max(width_d / w_eps);
+            if ratio > max_ratio {
+                max_ratio = ratio;
+                max_idx = i;
+            }
+        }
+        if max_ratio > 1.0 {
+            keep[max_idx] = true;
+            stack.push((first, max_idx));
+            stack.push((max_idx, last));
+        }
+    }
+    (0..n).filter(|&i| keep[i]).collect()
+}
+
 /// Perpendicular distance from point `p` to segment `a–b`.
 pub fn point_segment_distance(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     let dx = bx - ax;
@@ -117,6 +182,38 @@ pub fn point_segment_distance(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f
     let ex = px - cx;
     let ey = py - cy;
     (ex * ex + ey * ey).sqrt()
+}
+
+/// Minimum distance between two closed line segments `a–b` and `c–d`.
+#[allow(clippy::too_many_arguments)]
+pub fn segment_segment_distance(
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    cx: f32,
+    cy: f32,
+    dx: f32,
+    dy: f32,
+) -> f32 {
+    // Check for proper or endpoint intersection first.
+    let cross = |ox: f32, oy: f32, px: f32, py: f32, qx: f32, qy: f32| -> f32 {
+        (px - ox) * (qy - oy) - (py - oy) * (qx - ox)
+    };
+    let d1 = cross(ax, ay, bx, by, cx, cy);
+    let d2 = cross(ax, ay, bx, by, dx, dy);
+    let d3 = cross(cx, cy, dx, dy, ax, ay);
+    let d4 = cross(cx, cy, dx, dy, bx, by);
+    if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0))
+        && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+    {
+        return 0.0;
+    }
+    let a_cd = point_segment_distance(ax, ay, cx, cy, dx, dy);
+    let b_cd = point_segment_distance(bx, by, cx, cy, dx, dy);
+    let c_ab = point_segment_distance(cx, cy, ax, ay, bx, by);
+    let d_ab = point_segment_distance(dx, dy, ax, ay, bx, by);
+    a_cd.min(b_cd).min(c_ab).min(d_ab)
 }
 
 /// Convert strokes drawn in *display* coordinates (origin at the top-left of

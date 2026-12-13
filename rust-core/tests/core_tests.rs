@@ -307,3 +307,102 @@ fn jitter_on_straight_line_is_reduced() {
         .fold(0.0f32, f32::max);
     assert!(max_dev < 1.0, "jitter not reduced: max deviation {max_dev}");
 }
+
+#[test]
+fn erase_segment_catches_fast_swipe_and_merges_undo() {
+    let mut doc = InkDocument::new();
+    // Three vertical lines at x = 50, 100, 150.
+    for x in [50.0f32, 100.0, 150.0] {
+        let id = doc.begin_stroke(0, 0xFF000000, 2.0, 1.0, 0);
+        doc.extend_stroke(id, &[x, x], &[0.0, 100.0], &[0.5, 0.5], &[0, 10])
+            .unwrap();
+        doc.finalize_stroke(id, 0.5).unwrap();
+    }
+    assert_eq!(doc.page_stroke_count(0), 3);
+    // Swipe horizontally from x=10 to x=120 (crosses x=50 and x=100, never landing on them).
+    let r1 = doc.erase_segment(0, 10.0, 50.0, 120.0, 50.0, 2.0, false);
+    assert_eq!(r1.len(), 2);
+    // Continue the same eraser gesture across x=150 with merge_undo = true.
+    let r2 = doc.erase_segment(0, 120.0, 50.0, 180.0, 50.0, 2.0, true);
+    assert_eq!(r2.len(), 1);
+    assert_eq!(doc.page_stroke_count(0), 0);
+    // One single undo restores all 3 strokes from that gesture.
+    doc.undo().unwrap();
+    assert_eq!(doc.page_stroke_count(0), 3);
+}
+
+#[test]
+fn update_stroke_sample_refines_estimated_pressure() {
+    let mut doc = InkDocument::new();
+    let id = doc.begin_stroke(0, 0xFF000000, 4.0, 1.0, 0);
+    // Initial estimated pressure was low; later refined to high.
+    doc.extend_stroke(id, &[0.0, 5.0, 10.0], &[0.0, 0.0, 0.0], &[0.1, 0.1, 0.1], &[0, 4, 8])
+        .unwrap();
+    assert!(doc.update_stroke_sample(id, 0, 0.5, 0.2, 0.95));
+    assert!(doc.update_stroke_sample(id, 1, 5.0, 0.0, 0.95));
+    assert!(doc.update_stroke_sample(id, 2, 10.0, 0.0, 0.95));
+    assert!(!doc.update_stroke_sample(id, 99, 0.0, 0.0, 0.5));
+    doc.finalize_stroke(id, 0.5).unwrap();
+    let s = doc.get(id).unwrap();
+    assert!((s.points.x[0] - 0.5).abs() < 1e-4);
+    assert!(s.points.pressure.iter().all(|p| *p > 0.9));
+}
+
+#[test]
+fn zero_dt_samples_do_not_spike_width() {
+    // Fast stroke where several samples share the same integer millisecond.
+    let mut doc = InkDocument::new();
+    let id = doc.begin_stroke(0, 0xFF000000, 4.0, 1.0, 0);
+    let n = 60;
+    let xs: Vec<f32> = (0..n).map(|i| i as f32 * 5.0).collect();
+    let ys: Vec<f32> = (0..n).map(|i| 10.0 + (i as f32 * 0.2).sin() * 6.0).collect();
+    let ps = vec![0.6; n];
+    // Repeating timestamp pairs (dt == 0 on odd indices).
+    let ts: Vec<u32> = (0..n).map(|i| (i / 2) as u32 * 6).collect();
+    doc.extend_stroke(id, &xs, &ys, &ps, &ts).unwrap();
+    doc.finalize_stroke(id, 0.5).unwrap();
+    let s = doc.get(id).unwrap();
+    // Interior widths should be smooth with no sudden >20% spikes between neighbors.
+    let len = s.points.width.len();
+    for i in 2..len.saturating_sub(2) {
+        let a = s.points.width[i - 1];
+        let b = s.points.width[i];
+        let ratio = (b - a).abs() / a.max(0.01);
+        assert!(ratio < 0.25, "width spike at {i}: {a} -> {b}");
+    }
+}
+
+#[test]
+fn pressure_variation_preserved_on_straight_stroke() {
+    let mut doc = InkDocument::new();
+    let id = doc.begin_stroke(0, 0xFF000000, 6.0, 1.0, 0);
+    let n = 60;
+    let xs: Vec<f32> = (0..n).map(|i| i as f32 * 3.0).collect();
+    let ys: Vec<f32> = vec![50.0; n];
+    // Light -> heavy in middle -> light
+    let ps: Vec<f32> = (0..n)
+        .map(|i| {
+            let t = i as f32 / (n - 1) as f32;
+            0.1 + 0.9 * (t * std::f32::consts::PI).sin()
+        })
+        .collect();
+    let ts: Vec<u32> = (0..n).map(|i| i as u32 * 5).collect();
+    doc.extend_stroke(id, &xs, &ys, &ps, &ts).unwrap();
+    let kept = doc.finalize_stroke(id, 0.5).unwrap();
+    assert!(kept >= 3, "straight stroke with pressure wave lost interior widths (kept {kept})");
+    let s = doc.get(id).unwrap();
+    let max_w = s.points.width.iter().copied().fold(0.0f32, f32::max);
+    let end_w = s.points.width[0].max(*s.points.width.last().unwrap());
+    assert!(max_w > end_w * 1.4, "middle peak width {max_w} not preserved vs ends {end_w}");
+}
+
+#[test]
+fn visible_query_filters_exact_bounds_in_same_cell() {
+    let mut doc = InkDocument::new();
+    // Stroke at (10, 10)-(20, 20), query at (80, 80)-(100, 100): same 128pt cell, no overlap.
+    let id = doc.begin_stroke(0, 0xFF000000, 2.0, 1.0, 0);
+    doc.extend_stroke(id, &[10.0, 20.0], &[10.0, 20.0], &[0.5, 0.5], &[0, 10])
+        .unwrap();
+    doc.finalize_stroke(id, 0.5).unwrap();
+    assert!(doc.visible_stroke_ids(0, (80.0, 80.0, 100.0, 100.0)).is_empty());
+}

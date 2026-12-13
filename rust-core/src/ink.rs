@@ -70,6 +70,38 @@ impl StrokePoints {
         best
     }
 
+    /// Minimum distance from line segment `(ax, ay)–(bx, by)` to this
+    /// stroke's polyline.
+    pub fn distance_to_segment(&self, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+        let n = self.len();
+        if n == 0 {
+            return f32::INFINITY;
+        }
+        if n == 1 {
+            return geometry::point_segment_distance(self.x[0], self.y[0], ax, ay, bx, by);
+        }
+        let mut best = f32::INFINITY;
+        for i in 0..(n - 1) {
+            let d = geometry::segment_segment_distance(
+                ax,
+                ay,
+                bx,
+                by,
+                self.x[i],
+                self.y[i],
+                self.x[i + 1],
+                self.y[i + 1],
+            );
+            if d < best {
+                best = d;
+                if best <= 0.0 {
+                    break;
+                }
+            }
+        }
+        best
+    }
+
     /// Width of the stroke at sample `i`, used by the eraser tolerance.
     pub fn width_at(&self, i: usize) -> f32 {
         self.width.get(i).copied().unwrap_or(1.0)
@@ -91,6 +123,10 @@ pub struct Stroke {
     pub bounds: (f32, f32, f32, f32),
     /// Cached maximum sample width (eraser tolerance without rescanning).
     pub max_width: f32,
+    /// Last smoothed writing velocity (pt/sec) during live input so samples
+    /// with equal integer timestamps carry velocity forward instead of spiking
+    /// to zero.
+    pub(crate) last_velocity: f32,
     /// Tombstone flag: deleted strokes keep their slot (and id stability)
     /// until the next save/load compaction.
     pub deleted: bool,
@@ -108,6 +144,7 @@ impl Stroke {
             points: StrokePoints::new(),
             bounds: (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY),
             max_width: 0.0,
+            last_velocity: 0.0,
             deleted: false,
         }
     }
@@ -197,6 +234,12 @@ impl InkDocument {
 
     pub fn next_id(&self) -> u64 {
         self.next_id
+    }
+
+    pub(crate) fn bump_next_id(&mut self, min_next_id: u64) {
+        if min_next_id > self.next_id {
+            self.next_id = min_next_id;
+        }
     }
 
     pub fn stroke_count(&self) -> usize {
@@ -295,6 +338,7 @@ impl InkDocument {
         let mut last_y = stroke.points.y.last().copied();
         let mut last_t = stroke.points.t_ms.last().copied().unwrap_or(0);
         let mut last_w = stroke.points.width.last().copied().unwrap_or(stroke.base_width);
+        let mut last_v = stroke.last_velocity;
 
         for i in 0..take {
             let (x, y) = (xs[i], ys[i]);
@@ -308,7 +352,17 @@ impl InkDocument {
             };
             let p = if p <= 0.0 { 0.5 } else { p };
             let t = t_ms[i].max(last_t);
-            let w = provisional_width(stroke.base_width, p, last_x, last_y, last_t, x, y, t);
+            let (w, next_v) = provisional_width(
+                stroke.base_width,
+                p,
+                last_x,
+                last_y,
+                last_t,
+                last_v,
+                x,
+                y,
+                t,
+            );
             // Light smoothing of provisional widths (final pass redoes this).
             let w = 0.6 * w + 0.4 * last_w;
             stroke.points.x.push(x);
@@ -324,16 +378,44 @@ impl InkDocument {
             last_y = Some(y);
             last_t = t;
             last_w = w;
+            last_v = next_v;
         }
+        stroke.last_velocity = last_v;
         let total = stroke.points.len();
         self.version = self.version.wrapping_add(1);
         Some(total)
     }
 
-    /// Pen-up: smooth (one Chaikin iteration on long-enough strokes),
-    /// simplify with RDP at `epsilon` (in page points), recompute widths and
-    /// bounds, and record the stroke in the undo history. Returns the final
-    /// point count.
+    /// Update an already-committed sample of a live stroke when Apple Pencil
+    /// delivers refined estimated properties (force, altitude, location).
+    pub fn update_stroke_sample(
+        &mut self,
+        id: u64,
+        index: usize,
+        x: f32,
+        y: f32,
+        pressure: f32,
+    ) -> bool {
+        let Some(stroke) = self.get_mut(id) else {
+            return false;
+        };
+        if stroke.deleted || index >= stroke.points.len() {
+            return false;
+        }
+        if x.is_finite() && y.is_finite() {
+            stroke.points.x[index] = x;
+            stroke.points.y[index] = y;
+        }
+        if pressure.is_finite() && pressure > 0.0 {
+            stroke.points.pressure[index] = pressure.clamp(0.0, 1.0);
+        }
+        true
+    }
+
+    /// Pen-up: corner-preserving smooth + arc-length resample, compute
+    /// variable widths with arc-length tapering, width-aware RDP simplify at
+    /// `epsilon` (in page points), recompute bounds, and record in undo
+    /// history. Returns the final point count.
     pub fn finalize_stroke(&mut self, id: u64, epsilon: f32) -> Option<usize> {
         let eps = if epsilon.is_finite() && epsilon > 0.0 {
             epsilon.clamp(0.02, 8.0)
@@ -344,10 +426,11 @@ impl InkDocument {
         if stroke.deleted {
             return Some(0);
         }
-        // Smooth only substantial strokes. Small strokes (dots,
-        // letterforms, short ticks) keep their exact shape — smoothing
-        // them visibly shrinks corners and loops and feels unresponsive.
-        if stroke.points.len() >= 12 {
+        // Smooth dense handwritten strokes (>= 8 samples and >= 8 pt span)
+        // with corner-preserving Gaussian blur so normal letters look silky
+        // smooth without shrinking corners or loops. Tiny/sparse strokes
+        // (dots, ticks, <8 samples) keep their exact points untouched.
+        if stroke.points.len() >= 8 {
             let (mut minx, mut miny) = (f32::INFINITY, f32::INFINITY);
             let (mut maxx, mut maxy) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
             for i in 0..stroke.points.len() {
@@ -357,12 +440,16 @@ impl InkDocument {
                 if x > maxx { maxx = x; }
                 if y > maxy { maxy = y; }
             }
-            if maxx - minx >= 40.0 || maxy - miny >= 40.0 {
+            if maxx - minx >= 8.0 || maxy - miny >= 8.0 {
                 smooth_points(&mut stroke.points);
             }
         }
-        simplify_points(stroke, eps);
+        // Compute widths on the dense/uniformly-resampled points BEFORE RDP
+        // simplification so binomial width smoothing and arc-length tapering
+        // are independent of RDP point sparsity, and RDP can preserve
+        // expressive pressure variations on straight strokes.
         recompute_widths(stroke);
+        simplify_points(stroke, eps);
         stroke.recompute_bounds();
         let count = stroke.points.len();
         let (page, bounds) = (stroke.page, stroke.bounds);
@@ -428,48 +515,97 @@ impl InkDocument {
                 }
             }
         }
-        // Return in drawing (page) order for deterministic rendering.
+        // Return in drawing (page) order for deterministic rendering, with
+        // exact bounds check so cell neighbours outside `rect` are excluded.
         self.page_stroke_ids(page)
             .into_iter()
-            .filter(|id| candidates.contains(id))
+            .filter(|id| {
+                if !candidates.contains(id) {
+                    return false;
+                }
+                let s = self.get(*id).unwrap();
+                s.bounds.2 >= minx && s.bounds.0 <= maxx && s.bounds.3 >= miny && s.bounds.1 <= maxy
+            })
             .collect()
     }
 
     /// Erase every stroke on `page` passing within `radius` of `(x, y)`
     /// (plus half the local stroke width). Returns the removed ids.
     pub fn erase_at(&mut self, page: u32, x: f32, y: f32, radius: f32) -> Vec<u64> {
-        if !x.is_finite() || !y.is_finite() || !radius.is_finite() {
+        self.erase_segment(page, x, y, x, y, radius, false)
+    }
+
+    /// Erase every stroke on `page` passing within `radius` (plus half stroke
+    /// width) of the segment `(x0, y0)–(x1, y1)`. When `merge_undo` is true,
+    /// newly erased strokes merge into the most recent `HistoryOp::Removed`
+    /// entry so an entire eraser swipe undoes in one step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn erase_segment(
+        &mut self,
+        page: u32,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        radius: f32,
+        merge_undo: bool,
+    ) -> Vec<u64> {
+        if !x0.is_finite()
+            || !y0.is_finite()
+            || !x1.is_finite()
+            || !y1.is_finite()
+            || !radius.is_finite()
+        {
             return Vec::new();
         }
         let r = radius.max(0.0);
-        // Candidates from the grid cell(s) overlapped by the eraser disc.
+        let min_x = x0.min(x1) - r - 8.0;
+        let max_x = x0.max(x1) + r + 8.0;
+        let min_y = y0.min(y1) - r - 8.0;
+        let max_y = y0.max(y1) + r + 8.0;
+        // Candidates from the grid cell(s) overlapped by the eraser sweep.
         let mut candidates: HashSet<u64> = HashSet::new();
-        let cx0 = grid_cell(x - r - 8.0);
-        let cx1 = grid_cell(x + r + 8.0);
-        let cy0 = grid_cell(y - r - 8.0);
-        let cy1 = grid_cell(y + r + 8.0);
-        for cx in cx0..=cx1 {
-            for cy in cy0..=cy1 {
-                if let Some(ids) = self.grid.get(&(page, cx, cy)) {
-                    candidates.extend(ids.iter().copied());
+        let cx0 = grid_cell(min_x);
+        let cx1 = grid_cell(max_x);
+        let cy0 = grid_cell(min_y);
+        let cy1 = grid_cell(max_y);
+        if (cx1 - cx0).abs() > 256 || (cy1 - cy0).abs() > 256 {
+            candidates.extend(self.page_stroke_ids(page));
+        } else {
+            for cx in cx0..=cx1 {
+                for cy in cy0..=cy1 {
+                    if let Some(ids) = self.grid.get(&(page, cx, cy)) {
+                        candidates.extend(ids.iter().copied());
+                    }
                 }
             }
         }
         if candidates.is_empty() {
             candidates.extend(self.page_stroke_ids(page));
         }
+        let is_point = (x1 - x0).abs() < 1e-4 && (y1 - y0).abs() < 1e-4;
         let mut removed: Vec<u64> = Vec::new();
         for id in candidates {
             if let Some(s) = self.get(id) {
                 if s.deleted || s.page != page {
                     continue;
                 }
-                let d = s.points.distance_to(x, y);
-                // Tolerance includes half the stroke width sampled near the
-                // closest approach: approximate with max width, which is
-                // conservative (eraser feels slightly generous, like Pencil).
                 let hw = s.max_width * 0.5;
-                if d <= r + hw {
+                let tol = r + hw;
+                // Quick bounding-box reject before segment distance test.
+                if s.bounds.2 + tol < x0.min(x1)
+                    || s.bounds.0 - tol > x0.max(x1)
+                    || s.bounds.3 + tol < y0.min(y1)
+                    || s.bounds.1 - tol > y0.max(y1)
+                {
+                    continue;
+                }
+                let d = if is_point {
+                    s.points.distance_to(x0, y0)
+                } else {
+                    s.points.distance_to_segment(x0, y0, x1, y1)
+                };
+                if d <= tol {
                     removed.push(id);
                 }
             }
@@ -484,7 +620,15 @@ impl InkDocument {
                 s.deleted = true;
             }
         }
-        self.undo_stack.push(HistoryOp::Removed(removed.clone()));
+        if merge_undo {
+            if let Some(HistoryOp::Removed(existing)) = self.undo_stack.last_mut() {
+                existing.extend_from_slice(&removed);
+            } else {
+                self.undo_stack.push(HistoryOp::Removed(removed.clone()));
+            }
+        } else {
+            self.undo_stack.push(HistoryOp::Removed(removed.clone()));
+        }
         self.redo_stack.clear();
         self.version = self.version.wrapping_add(1);
         removed
@@ -614,24 +758,33 @@ fn provisional_width(
     last_x: Option<f32>,
     last_y: Option<f32>,
     last_t: u32,
+    last_velocity: f32,
     x: f32,
     y: f32,
     t: u32,
-) -> f32 {
+) -> (f32, f32) {
     let velocity = match (last_x, last_y) {
         (Some(lx), Some(ly)) => {
             let dt = t.saturating_sub(last_t) as f32 / 1000.0;
             if dt > 0.0005 {
                 let dx = x - lx;
                 let dy = y - ly;
-                (dx * dx + dy * dy).sqrt() / dt
+                let raw = (dx * dx + dy * dy).sqrt() / dt;
+                // Smooth velocity so 240 Hz timing quantization doesn't jitter width.
+                if last_velocity > 0.0 {
+                    0.45 * raw + 0.55 * last_velocity
+                } else {
+                    raw
+                }
             } else {
-                0.0
+                // Carry forward previous velocity instead of dropping to 0.0
+                // when two samples quantize to the same millisecond.
+                last_velocity
             }
         }
         _ => 0.0,
     };
-    width_from_pressure_velocity(base, pressure, velocity)
+    (width_from_pressure_velocity(base, pressure, velocity), velocity)
 }
 
 fn width_from_pressure_velocity(base: f32, pressure: f32, velocity_pt_per_sec: f32) -> f32 {
@@ -728,7 +881,7 @@ fn resample_points(pts: &StrokePoints) -> StrokePoints {
         return pts.clone();
     }
     let avg = total / (n - 1) as f32;
-    let mut ds = avg.clamp(0.8, 4.0);
+    let mut ds = avg.clamp(0.6, 3.0);
     let max_count = (2 * n).max(16) as f32;
     if total / ds > max_count {
         ds = total / max_count;
@@ -796,7 +949,8 @@ fn simplify_points(stroke: &mut Stroke, epsilon: f32) {
     if n <= 3 {
         return;
     }
-    let keep = geometry::simplify_rdp(&pts.x, &pts.y, epsilon);
+    let width_eps = (stroke.base_width * 0.12).max(0.25);
+    let keep = geometry::simplify_rdp_with_width(&pts.x, &pts.y, &pts.width, epsilon, width_eps);
     if keep.len() >= n {
         return;
     }
@@ -818,21 +972,46 @@ fn recompute_widths(stroke: &mut Stroke) {
         return;
     }
     let base = stroke.base_width;
-    let mut widths: Vec<f32> = Vec::with_capacity(n);
-    for i in 0..n {
-        let velocity = if i == 0 {
-            0.0
+    // Cumulative arc length (used both for velocity and arc-length tapering).
+    let mut cum = vec![0.0f32; n];
+    for i in 1..n {
+        let dx = stroke.points.x[i] - stroke.points.x[i - 1];
+        let dy = stroke.points.y[i] - stroke.points.y[i - 1];
+        cum[i] = cum[i - 1] + (dx * dx + dy * dy).sqrt();
+    }
+    let total_len = cum[n - 1];
+
+    // Compute local velocities, carrying forward previous velocity whenever
+    // adjacent samples truncate to the same millisecond so fast strokes never
+    // bulge periodically at 240 Hz.
+    let mut velocities = vec![0.0f32; n];
+    let mut last_v = 0.0f32;
+    for i in 1..n {
+        let dt = stroke.points.t_ms[i].saturating_sub(stroke.points.t_ms[i - 1]) as f32 / 1000.0;
+        let v = if dt > 0.0005 {
+            let ds = cum[i] - cum[i - 1];
+            ds / dt
         } else {
-            let dt = stroke.points.t_ms[i].saturating_sub(stroke.points.t_ms[i - 1]) as f32 / 1000.0;
-            if dt > 0.0005 {
-                let dx = stroke.points.x[i] - stroke.points.x[i - 1];
-                let dy = stroke.points.y[i] - stroke.points.y[i - 1];
-                (dx * dx + dy * dy).sqrt() / dt
-            } else {
-                0.0
-            }
+            last_v
         };
-        widths.push(width_from_pressure_velocity(base, stroke.points.pressure[i], velocity));
+        velocities[i] = v;
+        last_v = v;
+    }
+    if n > 1 {
+        velocities[0] = velocities[1];
+    }
+    if n >= 3 {
+        let src = velocities.clone();
+        for i in 0..n {
+            let lo = i.saturating_sub(1);
+            let hi = (i + 1).min(n - 1);
+            velocities[i] = (src[lo] + 2.0 * src[i] + src[hi]) / 4.0;
+        }
+    }
+
+    let mut widths: Vec<f32> = Vec::with_capacity(n);
+    for (p, v) in stroke.points.pressure.iter().zip(velocities.iter()) {
+        widths.push(width_from_pressure_velocity(base, *p, *v));
     }
     // Two binomial [1,2,1] passes for a smooth width profile (pressure
     // samples are noisy at 240 Hz; box averaging leaves visible steps).
@@ -846,12 +1025,16 @@ fn recompute_widths(stroke: &mut Stroke) {
             }
         }
     }
-    // Tapered ends (pen-down / pen-up feel): ramp the first/last samples
-    // like a brush touching down, on strokes long enough to show it.
-    if n > 6 {
+    // Tapered ends by ARC LENGTH (pen-down / pen-up brush feel), independent
+    // of sample density or downstream simplification.
+    if n > 4 && total_len > base * 2.0 {
+        let taper_len = (total_len * 0.12).clamp(2.0, (base * 2.5).max(6.0));
         for (i, w) in widths.iter_mut().enumerate() {
-            let edge = i.min(n - 1 - i) as f32;
-            let ramp = (0.45 + edge * 0.16).min(1.0);
+            let edge_dist = cum[i].min(total_len - cum[i]);
+            let u = (edge_dist / taper_len).clamp(0.0, 1.0);
+            // Smoothstep ramp from 0.50 at tip to 1.00 inside stroke.
+            let smooth_u = u * u * (3.0 - 2.0 * u);
+            let ramp = 0.50 + 0.50 * smooth_u;
             *w *= ramp;
         }
     }

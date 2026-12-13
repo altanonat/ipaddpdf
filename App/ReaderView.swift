@@ -1,16 +1,19 @@
 import PDFKit
+import QuartzCore
 import SwiftUI
 import UIKit
 
 // MARK: - ReaderView (SwiftUI wrapper)
 
 struct ReaderView: UIViewRepresentable {
+    /// Changes every time a new document or blank notebook is opened.
+    let documentID: UUID
     /// Nil for a blank-only notebook (no underlying PDF file).
     let documentURL: URL?
     let coordinator: InkCoordinator
 
     final class Coordinator {
-        var loadedURL: URL?
+        var loadedDocumentID: UUID?
         var loadedSlots: [PageSlot] = []
     }
 
@@ -22,7 +25,7 @@ struct ReaderView: UIViewRepresentable {
         coordinator.readerView = view
         let doc = documentURL.flatMap { PDFDocument(url: $0) }
         view.setContent(pdfDocument: doc, slots: coordinator.slots)
-        context.coordinator.loadedURL = documentURL
+        context.coordinator.loadedDocumentID = documentID
         context.coordinator.loadedSlots = coordinator.slots
         view.applyTool(coordinator.tool)
         return view
@@ -31,11 +34,12 @@ struct ReaderView: UIViewRepresentable {
     func updateUIView(_ uiView: FastReaderScrollView, context: Context) {
         uiView.coordinator = coordinator
         coordinator.readerView = uiView
-        if context.coordinator.loadedURL != documentURL {
-            context.coordinator.loadedURL = documentURL
+        if context.coordinator.loadedDocumentID != documentID {
+            context.coordinator.loadedDocumentID = documentID
             let doc = documentURL.flatMap { PDFDocument(url: $0) }
             uiView.setContent(pdfDocument: doc, slots: coordinator.slots)
             context.coordinator.loadedSlots = coordinator.slots
+            uiView.applyTool(coordinator.tool)
         } else if context.coordinator.loadedSlots != coordinator.slots {
             context.coordinator.loadedSlots = coordinator.slots
             uiView.applySlots(coordinator.slots)
@@ -45,27 +49,27 @@ struct ReaderView: UIViewRepresentable {
 
 // MARK: - FastReaderScrollView
 
-/// A deliberately simple, fast PDF scroll view:
+/// Fast, low-latency PDF & notebook scroll view designed for Apple Pencil:
 ///
-/// * Pages are rendered with PDFKit's `thumbnail(with:rotation:)` into
-///   cached UIImages at the *current* zoom bucket — identical drawing
-///   quality to `PDFView`, but only for pages on screen (plus a margin).
-/// * During pinch-zoom the cached images are simply GPU-scaled (no work on
-///   the main thread); on zoom-settle, visible pages re-render sharply on a
-///   background serial queue.
-/// * Page views are created lazily around the viewport and dropped when far
-///   away, so memory stays bounded regardless of document length.
-/// * Ink canvas coordinates are PDF *display points* (origin top-left), so
-///   touch → Rust conversion is a division by nothing at all: `location(in:)`
-///   already returns un-zoomed page points.
+/// * Pages are rasterised via `PDFPage.draw(with: .cropBox, to:)` at the
+///   current zoom bucket (respecting 0/90/180/270° rotation and crop boxes)
+///   into an LRU-bounded cache; only visible pages exist in memory.
+/// * `delaysContentTouches = false` removes UIScrollView's ~150 ms pen-down
+///   buffering delay so Apple Pencil ink appears immediately on contact.
+/// * Touch arbitration separates Pencil from finger/palm: Pencil always
+///   writes/erases while 1 finger scrolls (or 2 fingers when finger-drawing
+///   is enabled), with palm-lift cooldown and pinch suppression while drawing.
+/// * A single `UIPencilInteraction` handles Apple Pencil double-tap cleanly
+///   across all pages.
 final class FastReaderScrollView: UIScrollView {
     weak var coordinator: InkCoordinator?
 
     private(set) var slots: [PageSlot] = []
     private var pdfPages: [PDFPage] = []
-    private var pageSizes: [CGSize] = []     // displayed size per slot
+    private var pageSizes: [CGSize] = []     // upright displayed size per slot
     private var pageOffsets: [CGFloat] = []  // y origin of each page in content coords
     private var maxPageWidth: CGFloat = 0
+    private var unscaledContentSize: CGSize = .zero
 
     let contentView = UIView()
     private var pageViews: [Int: PageView] = [:]
@@ -75,7 +79,15 @@ final class FastReaderScrollView: UIScrollView {
     private var needsFit = true
     private var lastBoundsSize: CGSize = .zero
     private var lastVisibleRange: Range<Int>?
+    private var lastReportedPageIndex: Int = -1
     private var documentRef: PDFDocument?
+    private var documentGeneration: Int = 0
+    private var pendingZoomRender: DispatchWorkItem?
+
+    /// Active ink canvas currently receiving a live stroke/erase gesture.
+    fileprivate weak var activeInkCanvas: InkCanvasView?
+    /// Timestamp when the last Apple Pencil stroke ended (palm-lift cooldown).
+    fileprivate var lastPencilEndTime: TimeInterval = 0
 
     private let topMargin: CGFloat = 24
     private let spacing: CGFloat = 24
@@ -84,10 +96,16 @@ final class FastReaderScrollView: UIScrollView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         delegate = self
-        // We arbitrate touches by type (see shouldReceive below): the pan
-        // gesture only ever receives finger/mouse touches, so a pencil
-        // touch can never start scrolling instead of drawing.
+        // Eliminate UIScrollView's ~150 ms touch-down delay so Apple Pencil
+        // strokes and dots begin immediately with zero artificial lag.
+        delaysContentTouches = false
+        canCancelContentTouches = true
+
+        // Arbitrate touches by type on both pan and pinch recognisers so
+        // Pencil touches and resting palms never hijack drawing.
         panGestureRecognizer.delegate = self
+        pinchGestureRecognizer?.delegate = self
+
         backgroundColor = .systemGray5
         minimumZoomScale = 0.4
         maximumZoomScale = 6.0
@@ -98,16 +116,36 @@ final class FastReaderScrollView: UIScrollView {
         imageCache.totalCostLimit = 220_000_000
         contentView.backgroundColor = .clear
         addSubview(contentView)
+
+        // Single Apple Pencil hardware double-tap interaction for the whole
+        // reader (attaching one per page causes multiple firings).
+        let pencilInteraction = UIPencilInteraction()
+        pencilInteraction.delegate = self
+        addInteraction(pencilInteraction)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    override func touchesShouldCancel(in view: UIView) -> Bool {
+        if let canvas = view as? InkCanvasView, canvas.hasActiveTouch {
+            return false
+        }
+        return super.touchesShouldCancel(in: view)
+    }
+
     // MARK: Document
 
     func setContent(pdfDocument doc: PDFDocument?, slots newSlots: [PageSlot]) {
+        activeInkCanvas?.finishOrCancelActiveGesture()
+        pendingZoomRender?.cancel()
+        documentGeneration &+= 1
+        // Always flush cached page bitmaps from any previous document!
+        imageCache.removeAllObjects()
+
         for pv in pageViews.values { pv.removeFromSuperview() }
         pageViews.removeAll()
         lastVisibleRange = nil
+        lastReportedPageIndex = -1
         pdfPages = []
         pageSizes = []
         pageOffsets = []
@@ -116,9 +154,16 @@ final class FastReaderScrollView: UIScrollView {
         if let doc {
             pdfPages = (0..<doc.pageCount).compactMap { doc.page(at: $0) }
         }
+        // Reset zoom safely before laying out new content.
+        setZoomScale(1.0, animated: false)
+        contentInset = .zero
+        contentOffset = .zero
         guard !slots.isEmpty else {
-            contentView.frame = .zero
+            unscaledContentSize = .zero
+            contentView.bounds = .zero
+            contentView.center = .zero
             contentSize = .zero
+            coordinator?.updateCurrentPage(index: 0, total: 0)
             return
         }
         computePageSizes()
@@ -126,30 +171,41 @@ final class FastReaderScrollView: UIScrollView {
         relayoutContent()
         if bounds.width > 0 { fitWidth(animated: false) }
         updateVisiblePages(forceRender: true)
+        reportCurrentPageIfNeeded()
     }
 
     /// Slot list changed (blank page inserted/deleted): rebuild layout and
     /// page views, keeping the reader on the same page at the same zoom.
     func applySlots(_ newSlots: [PageSlot]) {
+        activeInkCanvas?.finishOrCancelActiveGesture()
         let anchorIndex = min(currentPageIndex ?? 0, max(0, newSlots.count - 1))
-        let anchorZoom = zoomScale
+        let anchorZoom = max(minimumZoomScale, min(maximumZoomScale, zoomScale))
         for pv in pageViews.values { pv.removeFromSuperview() }
         pageViews.removeAll()
         lastVisibleRange = nil
+        lastReportedPageIndex = -1
         slots = newSlots
         guard !slots.isEmpty else {
-            contentView.frame = .zero
+            setZoomScale(1.0, animated: false)
+            unscaledContentSize = .zero
+            contentView.bounds = .zero
+            contentView.center = .zero
             contentSize = .zero
+            coordinator?.updateCurrentPage(index: 0, total: 0)
             return
         }
         computePageSizes()
+        setZoomScale(1.0, animated: false)
         relayoutContent()
-        if anchorZoom > 0 { setZoomScale(anchorZoom, animated: false) }
+        setZoomScale(anchorZoom, animated: false)
+        updateContentInsetsForCentering()
         if pageOffsets.indices.contains(anchorIndex) {
-            let y = max(0, pageOffsets[anchorIndex] * anchorZoom - 12)
+            let maxY = max(0, contentSize.height - bounds.height)
+            let y = min(maxY, max(0, pageOffsets[anchorIndex] * anchorZoom - 12))
             setContentOffset(CGPoint(x: contentOffset.x, y: y), animated: false)
         }
         updateVisiblePages(forceRender: true)
+        reportCurrentPageIfNeeded()
     }
 
     private func computePageSizes() {
@@ -157,7 +213,7 @@ final class FastReaderScrollView: UIScrollView {
             switch slot {
             case .pdf(let index):
                 return pdfPages.indices.contains(index)
-                    ? pdfPages[index].bounds(for: .cropBox).size
+                    ? PDFExporter.displayedSize(for: pdfPages[index])
                     : CGSize(width: 612, height: 792)
             case .blank(_, _, let width, let height):
                 return CGSize(width: width, height: height)
@@ -173,18 +229,23 @@ final class FastReaderScrollView: UIScrollView {
     }
 
     func applyTool(_ tool: InkTool) {
-        // Pencil and finger are handled simultaneously, by touch type:
-        // the scroll view's pan gesture always stays enabled so a finger
-        // can scroll at any time, and every ink canvas always receives
-        // touches so the pencil can draw/erase (per the selected tool).
-        // While an actual ink stroke is in flight the canvas temporarily
-        // disables the pan recogniser (see InkCanvasView) so the page
-        // doesn't scroll out from under the pen; finger drawing (when
-        // enabled in Settings) locks it the same way.
-        panGestureRecognizer.isEnabled = true
+        // Safely finish/cancel any in-flight stroke if the tool changed mid-stroke
+        // (e.g. accidental Pencil double-tap while drawing).
+        activeInkCanvas?.finishOrCancelActiveGesture()
+        updateGestureArbitration()
         for pv in pageViews.values {
             pv.inkCanvas.isUserInteractionEnabled = true
+            pv.inkCanvas.hideHoverCursor()
         }
+    }
+
+    func updateGestureArbitration() {
+        guard let coordinator else { return }
+        let fingerDraws = coordinator.allowFingerDrawing && (coordinator.tool == .pen || coordinator.tool == .eraser)
+        // When finger drawing is on, 1 finger writes/erases and 2 fingers scroll/zoom.
+        // When finger drawing is off, Apple Pencil writes/erases and 1 finger scrolls.
+        panGestureRecognizer.minimumNumberOfTouches = fingerDraws ? 2 : 1
+        panGestureRecognizer.isEnabled = true
     }
 
     var currentPageIndex: Int? {
@@ -197,6 +258,7 @@ final class FastReaderScrollView: UIScrollView {
         let target = min(max(zoomScale * factor, minimumZoomScale), maximumZoomScale)
         needsFit = false
         setZoomScale(target, animated: true)
+        schedulePostZoomRender(targetScale: target, delay: 0.32)
     }
 
     func zoomToFit() {
@@ -224,13 +286,15 @@ final class FastReaderScrollView: UIScrollView {
                 if needsFit {
                     fitWidth(animated: false)
                 } else if hadSize {
-                    // Keep the user's zoom; just refresh what's on screen.
+                    updateContentInsetsForCentering()
                     updateVisiblePages(forceRender: false)
                 }
             }
         }
     }
 
+    /// Updates page layout safely regardless of current `zoomScale` (never
+    /// writes `contentView.frame` directly while `contentView.transform` is scaled).
     private func relayoutContent() {
         guard !slots.isEmpty else { return }
         pageOffsets.removeAll(keepingCapacity: true)
@@ -241,10 +305,24 @@ final class FastReaderScrollView: UIScrollView {
         }
         let totalHeight = y - spacing + topMargin
         let width = maxPageWidth + sideMargin * 2
-        contentView.frame = CGRect(x: 0, y: 0, width: width, height: totalHeight)
-        contentSize = CGSize(width: width, height: totalHeight)
+        unscaledContentSize = CGSize(width: width, height: totalHeight)
+
+        let scale = zoomScale
+        contentView.bounds = CGRect(x: 0, y: 0, width: width, height: totalHeight)
+        contentView.center = CGPoint(x: width * scale / 2, y: totalHeight * scale / 2)
+        contentSize = CGSize(width: width * scale, height: totalHeight * scale)
         for (i, pv) in pageViews {
             pv.frame = frame(forPage: i)
+        }
+        updateContentInsetsForCentering()
+    }
+
+    private func updateContentInsetsForCentering() {
+        let horizontalInset = max(0, (bounds.width - contentSize.width) / 2)
+        let verticalInset = max(0, (bounds.height - contentSize.height) / 2)
+        let target = UIEdgeInsets(top: verticalInset, left: horizontalInset, bottom: verticalInset, right: horizontalInset)
+        if contentInset != target {
+            contentInset = target
         }
     }
 
@@ -255,11 +333,32 @@ final class FastReaderScrollView: UIScrollView {
     }
 
     private func fitWidth(animated: Bool) {
-        guard bounds.width > 0, let first = pageSizes.first else { return }
-        let target = (bounds.width - sideMargin * 2) / first.width
+        guard bounds.width > 0, !pageSizes.isEmpty else { return }
+        let idx = currentPageIndex ?? 0
+        let refWidth = pageSizes.indices.contains(idx) ? pageSizes[idx].width : pageSizes[0].width
+        let target = (bounds.width - sideMargin * 2) / max(refWidth, 1)
         let clamped = min(max(target, minimumZoomScale), maximumZoomScale)
         needsFit = false
         setZoomScale(clamped, animated: animated)
+        updateContentInsetsForCentering()
+        if animated {
+            schedulePostZoomRender(targetScale: clamped, delay: 0.32)
+        } else {
+            updateVisiblePages(forceRender: true)
+            for pv in pageViews.values { pv.updateInkScale(clamped) }
+        }
+    }
+
+    private func schedulePostZoomRender(targetScale: CGFloat, delay: TimeInterval) {
+        pendingZoomRender?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.updateContentInsetsForCentering()
+            self.updateVisiblePages(forceRender: true)
+            for pv in self.pageViews.values { pv.updateInkScale(self.zoomScale) }
+        }
+        pendingZoomRender = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     // MARK: Visible pages
@@ -299,16 +398,28 @@ final class FastReaderScrollView: UIScrollView {
         Int((zoomScale * UIScreen.main.scale * 10).rounded())
     }
 
+    private func reportCurrentPageIfNeeded() {
+        let total = slots.count
+        guard total > 0, let idx = currentPageIndex else { return }
+        if idx != lastReportedPageIndex {
+            lastReportedPageIndex = idx
+            coordinator?.updateCurrentPage(index: idx, total: total)
+        }
+    }
+
     private func updateVisiblePages(forceRender: Bool) {
         guard !slots.isEmpty, bounds.width > 0 else { return }
+        reportCurrentPageIfNeeded()
         guard let range = visibleRange(expansionScreens: 1.2) else { return }
         if !forceRender, let last = lastVisibleRange, last == range { return }
         lastVisibleRange = range
 
-        // Drop page views that are far off screen (bounded memory).
+        // Drop page views that are far off screen (bounded memory), never
+        // dropping the page actively being drawn on.
         let keepLo = max(0, range.lowerBound - 3)
         let keepHi = min(slots.count, range.upperBound + 3)
         for idx in Array(pageViews.keys) where idx < keepLo || idx >= keepHi {
+            if let pv = pageViews[idx], pv.inkCanvas === activeInkCanvas { continue }
             pageViews[idx]?.removeFromSuperview()
             pageViews.removeValue(forKey: idx)
         }
@@ -328,6 +439,7 @@ final class FastReaderScrollView: UIScrollView {
         let slot = slots[idx]
         let pv = PageView(pageIndex: idx, pageSize: pageSizes[idx], frame: frame(forPage: idx), blankStyle: slot.blankStyle)
         pv.inkCanvas.coordinator = coordinator
+        pv.inkCanvas.scrollView = self
         pv.inkCanvas.pageKey = slot.rustKey
         pv.updateInkScale(zoomScale)
         contentView.addSubview(pv)
@@ -353,6 +465,7 @@ final class FastReaderScrollView: UIScrollView {
         }
         let page = pdfPages[pdfIndex]
         let sizePt = pageSizes[idx]
+        let gen = documentGeneration
         // Render at the current zoom (times screen scale), capped to a
         // 4096 px longest edge to bound memory on huge pages.
         var renderScale = max(zoomScale * UIScreen.main.scale, 1.0)
@@ -361,11 +474,28 @@ final class FastReaderScrollView: UIScrollView {
         if longest > maxDim { renderScale *= maxDim / longest }
         let target = CGSize(width: max(1, (sizePt.width * renderScale).rounded()),
                             height: max(1, (sizePt.height * renderScale).rounded()))
+        let scaleX = target.width / max(sizePt.width, 1)
+        let scaleY = target.height / max(sizePt.height, 1)
         renderQueue.async { [weak self] in
-            let image = page.thumbnail(of: target, for: .cropBox)
-            self?.imageCache.setObject(image, forKey: key, cost: Int(target.width * target.height * 4))
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1.0
+            format.opaque = true
+            let renderer = UIGraphicsImageRenderer(size: target, format: format)
+            let image = renderer.image { ctx in
+                let cg = ctx.cgContext
+                cg.setFillColor(UIColor.white.cgColor)
+                cg.fill(CGRect(origin: .zero, size: target))
+                // Flip into Quartz bottom-left space and scale to target pixels.
+                // `PDFPage.draw(with: .cropBox, to:)` handles rotation, cropBox
+                // origin translation, and embedded annotations automatically.
+                cg.translateBy(x: 0, y: target.height)
+                cg.scaleBy(x: scaleX, y: -scaleY)
+                page.draw(with: .cropBox, to: cg)
+            }
             DispatchQueue.main.async { [weak self] in
-                guard let self, let current = self.pageViews[idx], current === pv,
+                guard let self, self.documentGeneration == gen else { return }
+                self.imageCache.setObject(image, forKey: key, cost: Int(target.width * target.height * 4))
+                guard let current = self.pageViews[idx], current === pv,
                       current.requestedBucket == bucket else { return }
                 current.imageView.image = image
                 current.renderedBucket = bucket
@@ -375,12 +505,17 @@ final class FastReaderScrollView: UIScrollView {
 }
 
 extension FastReaderScrollView: UIScrollViewDelegate, UIGestureRecognizerDelegate {
-    /// Pencil touches never reach the pan recogniser — they belong to the
-    /// ink canvas. Finger (and mouse) touches pan scroll as usual, so
-    /// scrolling and writing work simultaneously, decided by touch type.
+    /// Arbitrates Pencil vs finger/palm touches on pan and pinch recognisers:
+    /// * Pencil touches never trigger scrolling or pinching.
+    /// * While a stroke/erase is in flight, pan & pinch ignore resting palms.
+    /// * A short cooldown after Pencil lift suppresses accidental palm-lift jolt.
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        if gestureRecognizer === panGestureRecognizer {
-            return touch.type != .pencil
+        if gestureRecognizer === panGestureRecognizer || gestureRecognizer === pinchGestureRecognizer {
+            if touch.type == .pencil { return false }
+            if activeInkCanvas != nil { return false }
+            if gestureRecognizer === panGestureRecognizer && (CACurrentMediaTime() - lastPencilEndTime) < 0.18 {
+                return false
+            }
         }
         return true
     }
@@ -391,9 +526,25 @@ extension FastReaderScrollView: UIScrollViewDelegate, UIGestureRecognizerDelegat
         updateVisiblePages(forceRender: false)
     }
 
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        updateContentInsetsForCentering()
+    }
+
     func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+        updateContentInsetsForCentering()
         updateVisiblePages(forceRender: true)
         for pv in pageViews.values { pv.updateInkScale(scale) }
+    }
+}
+
+extension FastReaderScrollView: UIPencilInteractionDelegate {
+    /// Single handler for Apple Pencil double-tap (Pencil 2 / Pro): toggles
+    /// between Pen and Eraser unless the user explicitly disabled double-tap
+    /// in iPad Settings.
+    func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
+        guard let coordinator else { return }
+        if UIPencilInteraction.preferredTapAction == .ignore { return }
+        coordinator.tool = coordinator.tool == .eraser ? .pen : .eraser
     }
 }
 
@@ -404,6 +555,7 @@ final class PageView: UIView {
     let pageSize: CGSize
     let imageView = UIImageView()
     let inkCanvas: InkCanvasView
+    private var templateLayers: [CAShapeLayer] = []
 
     var renderedBucket = 0
     var requestedBucket = 0
@@ -439,6 +591,7 @@ final class PageView: UIView {
             fillLayer.strokeColor = nil
             fillLayer.contentsScale = UIScreen.main.scale
             layer.addSublayer(fillLayer)
+            templateLayers = [strokeLayer, fillLayer]
         }
 
         addSubview(inkCanvas)
@@ -447,71 +600,97 @@ final class PageView: UIView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func reloadStrokes() { inkCanvas.reloadStrokes() }
-    func updateInkScale(_ zoom: CGFloat) { inkCanvas.updateContentsScale(zoom) }
+
+    func updateInkScale(_ zoom: CGFloat) {
+        let s = min(4.0, UIScreen.main.scale * max(zoom, 1.0))
+        for tl in templateLayers { tl.contentsScale = s }
+        inkCanvas.updateContentsScale(zoom)
+    }
 }
 
 // MARK: - InkCanvasView
 
-/// Pencil canvas for one page. All committed geometry lives in the Rust
-/// core; this view only streams touch batches into it and renders the
-/// resulting polylines as shape layers.
+/// High-responsiveness Apple Pencil canvas for one page.
 ///
-/// Low-latency drawing strategy (standard for ink apps):
-/// * coalesced touches are committed to Rust immediately and appended to
-///   the live layer as a simple stroked path (no per-point work on main);
-/// * predicted touches are smoothed by Rust (`prink_smooth_preview`) and
-///   shown on a cheap preview layer that tracks ahead of the committed
-///   stroke — they are discarded, never stored;
-/// * on pen-up the stroke is finalised in Rust (Chaikin + RDP simplify +
-///   variable widths) and replaced by a single filled-outline shape layer.
+/// Key design choices for OneNote/GoodNotes-grade writing feel:
+/// * **Zero idle bitmap backing store** — does NOT override `draw(_:)` (which
+///   allocates ~30 MB per visible page at 4× zoom). Live strokes render into
+///   tiny chunked vector `CAShapeLayer`s (≤24 segments per chunk) so only the
+///   latest ~20–60 pt patch re-rasterises per 240 Hz touch batch, and older
+///   chunks stay frozen on the GPU.
+/// * **No implicit Core Animation lag** — all layer frame/path/position updates
+///   disable implicit animations, eliminating the 250 ms rubber-band drift on
+///   predicted ink.
+/// * **Sub-point precision + estimated property updates** — uses
+///   `preciseLocation(in:)` and implements `touchesEstimatedPropertiesUpdated`
+///   to feed hardware-refined Apple Pencil force/tilt/position into Rust.
+/// * **Zero pen-up pop** — live ink uses the exact same pressure + velocity
+///   width curve, arc-length start taper, and opacity (with `allowsGroupOpacity`
+///   for seamless semi-transparent highlighters) as the Rust finaliser.
+/// * **Bowtie-free geometry** — live segments use tangent-aligned capsules with
+///   round joins; committed strokes use centripetal Catmull-Rom densification
+///   and corner-splitting at sharp turns/hairpins.
+/// * **Continuous segment eraser + visual cursor + Apple Pencil hover** —
+///   fast eraser swipes test segment-to-stroke distance across coalesced
+///   touches and group into a single Undo step.
 final class InkCanvasView: UIView {
     weak var coordinator: InkCoordinator?
+    weak var scrollView: FastReaderScrollView?
     /// Rust ink key for this page slot (PDF index or stable blank key).
     var pageKey: UInt32 = 0
 
+    /// Disables all implicit Core Animation transitions on standalone layers.
+    private static let noActions: [String: CAAction] = [
+        "position": NSNull(),
+        "bounds": NSNull(),
+        "hidden": NSNull(),
+        "opacity": NSNull(),
+        "path": NSNull(),
+        "contentsScale": NSNull(),
+        "fillColor": NSNull(),
+        "strokeColor": NSNull(),
+        "lineWidth": NSNull(),
+        "sublayers": NSNull()
+    ]
+
     private var strokeLayers: [UInt64: CAShapeLayer] = [:]
+
+    // Live stroke chunked vector layers (created only while drawing)
+    private var liveContainerLayer: CALayer?
+    private var activeChunkLayer: CAShapeLayer?
+    private var activeChunkPath: CGMutablePath?
+    private var activeChunkSegmentCount: Int = 0
     private var predictedLayer: CAShapeLayer?
+    private static let maxSegmentsPerChunk = 24
 
-    /// One incrementally-drawn piece of the live stroke. Live ink is
-    /// painted in `draw(_:)` into only the dirty rect of each new segment —
-    /// no whole-path copies and no full-page layer re-rasterisation per
-    /// touch event, which is where the previous live layer lost frames.
-    private enum LiveSegment {
-        case dot(center: CGPoint, width: CGFloat)
-        /// Filled trapezoid between successive ribbon edge points
-        /// ([left0, right0, right1, left1]) — adjacent segments share an
-        /// edge, so width changes interpolate smoothly with no beading.
-        case ribbon(points: [CGPoint])
+    // Eraser / Apple Pencil Hover visual cursor
+    private var cursorLayer: CAShapeLayer?
 
-        var bounds: CGRect {
-            switch self {
-            case .dot(let center, let width):
-                return CGRect(x: center.x - width / 2, y: center.y - width / 2, width: width, height: width)
-            case .ribbon(let points):
-                var rect = CGRect.null
-                for p in points { rect = rect.union(CGRect(x: p.x, y: p.y, width: 0, height: 0)) }
-                return rect
-            }
-        }
-    }
+    // Live stroke state
+    private var liveOpaqueColor: UIColor = .red
+    private var liveOpacity: Float = 1.0
+    private var liveBaseWidth: CGFloat = 3.0
+    private var liveLastPoint: CGPoint?
+    private var liveLastWidth: CGFloat = 3.0
+    private var liveLastTimestamp: TimeInterval = 0
+    private var liveSmoothedVelocity: CGFloat = 0
+    private var liveSmoothedWidth: CGFloat?
+    private var liveArcLength: CGFloat = 0
 
-    private var liveSegments: [LiveSegment] = []
-    private var liveColor: UIColor = .red
-    private var liveBaseWidth: CGFloat = 3
-
+    // Touch & Rust tracking
     private var activeTouch: UITouch?
     private var activeStrokeID: UInt64 = 0
+    private var activeGestureTool: InkTool = .navigate
     private var strokeStartTimestamp: TimeInterval = 0
-    private var lastCommittedPoint: CGPoint = .zero
+    private var committedSampleCount: UInt32 = 0
+    private var estimationMap: [NSNumber: UInt32] = [:]
+
+    // Eraser drag state
+    private var lastEraserPoint: CGPoint?
+    private var eraserDidEraseInGesture = false
+
     private var displayContentsScale: CGFloat = UIScreen.main.scale
-    /// Ribbon state for incremental live rendering.
-    private var ribbonLastPoint: CGPoint?
-    private var ribbonLastLeft: CGPoint?
-    private var ribbonLastRight: CGPoint?
-    private var ribbonLastWidth: CGFloat = 0
-    private var smoothedLiveWidth: CGFloat?
-    private var liveSampleCount = 0
-    /// Reused FFI send buffers (no per-event allocations on the hot path).
+    /// Reused FFI send buffers (no per-event allocations on the touch hot path).
     private var reuseXs: [Float] = []
     private var reuseYs: [Float] = []
     private var reusePs: [Float] = []
@@ -520,17 +699,19 @@ final class InkCanvasView: UIView {
     /// recogniser for the duration of an ink stroke.
     private var panLocked = false
 
+    var hasActiveTouch: Bool { activeTouch != nil }
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .clear
-        isMultipleTouchEnabled = false
-        layer.contentsScale = displayContentsScale
-        // Strokes must not be clipped by the canvas' own bounds rounding.
+        // MUST be true so a palm resting on the canvas BEFORE Apple Pencil
+        // touches down does not cause UIKit to drop the Pencil touch!
+        isMultipleTouchEnabled = true
         clipsToBounds = false
-        // Double-tap (Pencil 2) toggles pen/eraser — see delegate below.
-        let pencilInteraction = UIPencilInteraction()
-        pencilInteraction.delegate = self
-        addInteraction(pencilInteraction)
+
+        // Apple Pencil Hover preview (supported on M2+ iPads; harmless no-op on others).
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
+        addGestureRecognizer(hover)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -541,6 +722,8 @@ final class InkCanvasView: UIView {
         guard let coordinator else { return }
         let ids = coordinator.ink.pageStrokeIDs(page: pageKey)
         let wanted = Set(ids)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         for (id, layer) in strokeLayers where !wanted.contains(id) {
             layer.removeFromSuperlayer()
             strokeLayers.removeValue(forKey: id)
@@ -552,60 +735,136 @@ final class InkCanvasView: UIView {
             self.layer.addSublayer(layer)
             strokeLayers[id] = layer
         }
+        CATransaction.commit()
     }
 
     func updateContentsScale(_ zoom: CGFloat) {
         let s = min(4.0, UIScreen.main.scale * max(zoom, 1.0))
         displayContentsScale = s
-        layer.contentsScale = s
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         for l in strokeLayers.values { l.contentsScale = s }
+        if let container = liveContainerLayer {
+            for sub in container.sublayers ?? [] { sub.contentsScale = s }
+        }
         predictedLayer?.contentsScale = s
-        if !liveSegments.isEmpty { setNeedsDisplay() }
+        cursorLayer?.contentsScale = s
+        CATransaction.commit()
     }
 
-    /// Paints only the live segments intersecting the dirty rect. Each new
-    /// touch batch invalidates just its own bounding box, so the cost per
-    /// event is O(new ink), not O(whole stroke / whole page).
-    override func draw(_ rect: CGRect) {
-        guard let context = UIGraphicsGetCurrentContext(), !liveSegments.isEmpty else { return }
-        context.setLineCap(.round)
-        context.setLineJoin(.round)
-        for segment in liveSegments where segment.bounds.intersects(rect) {
-            switch segment {
-            case .dot(let center, let width):
-                context.setFillColor(liveColor.cgColor)
-                let r = width / 2
-                context.fillEllipse(in: CGRect(x: center.x - r, y: center.y - r, width: width, height: width))
-            case .ribbon(let points):
-                guard points.count == 4 else { return }
-                let path = CGMutablePath()
-                path.move(to: points[0])
-                path.addLine(to: points[1])
-                path.addLine(to: points[2])
-                path.addLine(to: points[3])
-                path.closeSubpath()
-                context.addPath(path)
-                context.setFillColor(liveColor.cgColor)
-                context.fillPath()
+    func hideHoverCursor() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        cursorLayer?.isHidden = true
+        CATransaction.commit()
+    }
+
+    /// Cleanly finishes or cancels an in-flight stroke/erase when the tool
+    /// changes or document resets mid-gesture.
+    func finishOrCancelActiveGesture() {
+        guard activeTouch != nil || activeStrokeID != 0 else { return }
+        if activeGestureTool == .pen && activeStrokeID != 0, let coordinator {
+            if committedSampleCount > 0 {
+                let zoom = scrollView?.zoomScale ?? 1.0
+                let epsilon = Float(0.75 / max(zoom * UIScreen.main.scale, 1.0))
+                coordinator.ink.finalizeStroke(id: activeStrokeID, epsilon: epsilon)
+                if let data = coordinator.ink.strokeData(id: activeStrokeID) {
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    let layer = makeCommittedLayer(data)
+                    self.layer.addSublayer(layer)
+                    strokeLayers[activeStrokeID] = layer
+                    CATransaction.commit()
+                }
+                coordinator.bump()
+                coordinator.saveSoon()
+            } else {
+                coordinator.ink.cancelStroke(id: activeStrokeID)
             }
         }
+        clearLiveState()
+    }
+
+    // MARK: Apple Pencil Hover
+
+    @objc private func handleHover(_ gesture: UIHoverGestureRecognizer) {
+        guard activeTouch == nil, let coordinator else {
+            hideHoverCursor()
+            return
+        }
+        switch gesture.state {
+        case .began, .changed:
+            let loc = gesture.location(in: self)
+            switch coordinator.tool {
+            case .pen:
+                let r = max(1.5, CGFloat(coordinator.penWidth) * 0.5)
+                showCursor(at: loc, radius: r, fillColor: UIColor(coordinator.inkColor).withAlphaComponent(0.35),
+                           strokeColor: UIColor(coordinator.inkColor).withAlphaComponent(0.85), dashed: false)
+            case .eraser:
+                let r = eraserRadius()
+                showCursor(at: loc, radius: r, fillColor: UIColor.systemGray.withAlphaComponent(0.14),
+                           strokeColor: UIColor.label.withAlphaComponent(0.55), dashed: true)
+            case .navigate:
+                hideHoverCursor()
+            }
+        default:
+            hideHoverCursor()
+        }
+    }
+
+    private func showCursor(at center: CGPoint, radius: CGFloat, fillColor: UIColor, strokeColor: UIColor, dashed: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let cl: CAShapeLayer
+        if let existing = cursorLayer {
+            cl = existing
+        } else {
+            cl = CAShapeLayer()
+            cl.actions = Self.noActions
+            cl.zPosition = 100
+            layer.addSublayer(cl)
+            cursorLayer = cl
+        }
+        let d = radius * 2
+        let pad: CGFloat = 2
+        cl.bounds = CGRect(x: 0, y: 0, width: d + pad * 2, height: d + pad * 2)
+        cl.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        cl.position = center
+        cl.path = UIBezierPath(ovalIn: CGRect(x: pad, y: pad, width: d, height: d)).cgPath
+        cl.fillColor = fillColor.cgColor
+        cl.strokeColor = strokeColor.cgColor
+        cl.lineWidth = max(0.75, 1.25 / max(scrollView?.zoomScale ?? 1.0, 0.5))
+        cl.lineDashPattern = dashed ? [4, 3] : nil
+        cl.contentsScale = displayContentsScale
+        cl.isHidden = false
+        CATransaction.commit()
     }
 
     // MARK: Touches
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = touches.first, accepted(touch), activeTouch == nil,
-              let coordinator else { return }
-        let loc = touch.location(in: self)
+        // Select the first ACCEPTED touch (e.g. Apple Pencil) even if a palm
+        // touch arrived in the exact same UIEvent!
+        guard activeTouch == nil,
+              let coordinator,
+              coordinator.tool != .navigate,
+              let touch = touches.first(where: { accepted($0) }) else { return }
+
+        let loc = touch.preciseLocation(in: self)
 
         if coordinator.tool == .eraser {
             activeTouch = touch
+            activeGestureTool = .eraser
+            lastEraserPoint = loc
+            eraserDidEraseInGesture = false
             lockPan()
-            erase(at: loc)
+            showEraserCursor(at: loc)
+            eraseSegment(from: loc, to: loc)
             return
         }
         guard coordinator.tool == .pen else { return }
 
+        hideHoverCursor()
         let color = UIColor(coordinator.inkColor)
         let opacity = Float(min(1.0, max(0.05, coordinator.penOpacity)))
         let startMs = UInt64(max(0, touch.timestamp * 1000))
@@ -617,175 +876,357 @@ final class InkCanvasView: UIView {
             startTimeMs: startMs
         )
         guard id != 0 else { return }
+
         activeStrokeID = id
         activeTouch = touch
+        activeGestureTool = .pen
         strokeStartTimestamp = touch.timestamp
-        lastCommittedPoint = loc
+        committedSampleCount = 0
+        estimationMap.removeAll(keepingCapacity: true)
         lockPan()
 
         sendSamples([(touch, loc)], strokeID: id)
 
-        liveColor = color.withAlphaComponent(CGFloat(coordinator.penOpacity) * 0.92)
+        liveOpaqueColor = color.withAlphaComponent(1.0)
+        liveOpacity = opacity
         liveBaseWidth = CGFloat(coordinator.penWidth)
-        smoothedLiveWidth = nil
-        liveSampleCount = 0
-        let startWidth = nextLiveWidth(for: touch)
-        liveSegments = [.dot(center: loc, width: startWidth)]
-        ribbonLastPoint = loc
-        ribbonLastLeft = nil
-        ribbonLastRight = nil
-        ribbonLastWidth = startWidth
-        setNeedsDisplay(liveSegments[0].bounds.insetBy(dx: -2, dy: -2))
+        liveSmoothedVelocity = 0
+        liveSmoothedWidth = nil
+        liveArcLength = 0
+        liveLastTimestamp = touch.timestamp
 
-        let preview = makeStrokeLayer(color: color.withAlphaComponent(CGFloat(coordinator.penOpacity) * 0.45), lineWidth: CGFloat(coordinator.penWidth))
-        preview.fillColor = preview.strokeColor
-        preview.strokeColor = nil
+        let startWidth = nextLiveWidth(for: touch, point: loc, isStart: true)
+        liveLastPoint = loc
+        liveLastWidth = startWidth
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let container = CALayer()
+        container.actions = Self.noActions
+        container.opacity = opacity
+        // Group opacity makes overlapping live capsules & predicted tail
+        // composite cleanly with uniform alpha in highlighter mode!
+        container.allowsGroupOpacity = opacity < 0.999
+        container.zPosition = 10
+        layer.addSublayer(container)
+        liveContainerLayer = container
+
+        let preview = makeLiveFillLayer()
         preview.isHidden = true
-        layer.addSublayer(preview)
+        preview.zPosition = 1
+        container.addSublayer(preview)
         predictedLayer = preview
+
+        startNewChunk(in: container)
+        appendDotToActiveChunk(center: loc, width: startWidth)
+        flushActiveChunkGeometry()
+        CATransaction.commit()
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let coordinator, let active = activeTouch, touches.contains(active) else { return }
-        let touch = active
-        let loc = touch.location(in: self)
+        let loc = active.preciseLocation(in: self)
 
-        if coordinator.tool == .eraser {
-            erase(at: loc)
+        if activeGestureTool == .eraser {
+            var pts: [CGPoint] = []
+            if let coalesced = event?.coalescedTouches(for: active) {
+                pts = coalesced.map { $0.preciseLocation(in: self) }
+            }
+            if pts.last != loc { pts.append(loc) }
+            var prev = lastEraserPoint ?? loc
+            for p in pts {
+                eraseSegment(from: prev, to: p)
+                prev = p
+            }
+            lastEraserPoint = prev
+            showEraserCursor(at: loc)
             return
         }
-        guard coordinator.tool == .pen, activeStrokeID != 0 else { return }
 
-        // Commit coalesced samples (+ the current one).
+        guard activeGestureTool == .pen, activeStrokeID != 0, let container = liveContainerLayer else { return }
+
+        // Commit coalesced sub-frame samples (+ the current sample if distinct).
         var samples: [(UITouch, CGPoint)] = []
-        if let coalesced = event?.coalescedTouches(for: touch) {
-            samples = coalesced.map { ($0, $0.location(in: self)) }
+        if let coalesced = event?.coalescedTouches(for: active) {
+            samples = coalesced.map { ($0, $0.preciseLocation(in: self)) }
         }
         if samples.last?.1 != loc {
-            samples.append((touch, loc))
+            samples.append((active, loc))
         }
         sendSamples(samples, strokeID: activeStrokeID)
-        // Ribbon segments, appended incrementally and painted via
-        // dirty-rect draws (see draw(_:)). Width is low-pass filtered so
-        // pressure noise at 240 Hz doesn't make the edge lumpy, and each
-        // trapezoid interpolates width between its two endpoints.
-        var dirty: CGRect = .null
-        for (sampleTouch, p) in samples {
-            let w = nextLiveWidth(for: sampleTouch)
-            if let last = ribbonLastPoint {
-                let dx = p.x - last.x
-                let dy = p.y - last.y
-                let len = (dx * dx + dy * dy).squareRoot()
-                if len > 1e-4 {
-                    let nx = -dy / len
-                    let ny = dx / len
-                    let leftLast = ribbonLastLeft ?? CGPoint(x: last.x + nx * ribbonLastWidth / 2, y: last.y + ny * ribbonLastWidth / 2)
-                    let rightLast = ribbonLastRight ?? CGPoint(x: last.x - nx * ribbonLastWidth / 2, y: last.y - ny * ribbonLastWidth / 2)
-                    let leftP = CGPoint(x: p.x + nx * w / 2, y: p.y + ny * w / 2)
-                    let rightP = CGPoint(x: p.x - nx * w / 2, y: p.y - ny * w / 2)
-                    let segment = LiveSegment.ribbon(points: [leftLast, rightLast, rightP, leftP])
-                    liveSegments.append(segment)
-                    dirty = dirty.union(segment.bounds)
-                    ribbonLastLeft = leftP
-                    ribbonLastRight = rightP
-                }
-            } else {
-                let segment = LiveSegment.dot(center: p, width: w)
-                liveSegments.append(segment)
-                dirty = dirty.union(segment.bounds)
-            }
-            ribbonLastPoint = p
-            ribbonLastWidth = w
-            lastCommittedPoint = p
-        }
-        if !dirty.isNull {
-            setNeedsDisplay(dirty.insetBy(dx: -2, dy: -2))
-        }
 
-        // Preview the predicted tail. Raw predicted points are the most
-        // responsive option — hardware prediction is already smooth, and
-        // smoothing the tail only adds visible lag at direction changes.
-        // The preview layer is framed to the tail's tiny bounding box, so
-        // re-rasterising it each event is cheap.
-        if let predicted = event?.predictedTouches(for: touch), !predicted.isEmpty {
-            var points: [(CGPoint, CGFloat)] = [(lastCommittedPoint, smoothedLiveWidth ?? pressureWidth(for: touch))]
-            for t in predicted {
-                points.append((t.location(in: self), pressureWidth(for: t)))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (sampleTouch, p) in samples {
+            let prevPoint = liveLastPoint ?? p
+            let prevWidth = liveLastWidth
+            let w = nextLiveWidth(for: sampleTouch, point: p, isStart: false)
+            if activeChunkSegmentCount >= Self.maxSegmentsPerChunk {
+                flushActiveChunkGeometry()
+                startNewChunk(in: container)
             }
-            updatePredictedLayer(path: ribbonPath(points: points))
+            appendCapsuleToActiveChunk(from: prevPoint, w0: prevWidth, to: p, w1: w)
+            activeChunkSegmentCount += 1
+            liveLastPoint = p
+            liveLastWidth = w
+        }
+        flushActiveChunkGeometry()
+
+        // Predicted tail: hardware-predicted points ahead of the tip, rendered
+        // with the exact same bowtie-free capsule path and zero animation lag.
+        if let predicted = event?.predictedTouches(for: active), !predicted.isEmpty, let startPt = liveLastPoint {
+            var points: [(CGPoint, CGFloat)] = [(startPt, liveLastWidth)]
+            var vel = liveSmoothedVelocity
+            var prevT = liveLastTimestamp
+            var prevP = startPt
+            for t in predicted {
+                let p = t.preciseLocation(in: self)
+                let dt = t.timestamp - prevT
+                if dt > 0.0005 {
+                    let dx = p.x - prevP.x
+                    let dy = p.y - prevP.y
+                    let rawV = (dx * dx + dy * dy).squareRoot() / CGFloat(dt)
+                    vel = vel > 0 ? (0.45 * rawV + 0.55 * vel) : rawV
+                }
+                let w = widthFromPressureVelocity(pressure: CGFloat(touchPressure(t)), velocity: vel)
+                points.append((p, w))
+                prevT = t.timestamp
+                prevP = p
+            }
+            updatePredictedLayer(path: capsuleChainPath(points: points))
         } else {
             predictedLayer?.isHidden = true
+        }
+        CATransaction.commit()
+    }
+
+    override func touchesEstimatedPropertiesUpdated(_ touches: Set<UITouch>) {
+        guard let coordinator, activeStrokeID != 0, activeGestureTool == .pen else { return }
+        for touch in touches {
+            guard let key = touch.estimationUpdateIndex,
+                  let sampleIdx = estimationMap[key] else { continue }
+            let loc = touch.preciseLocation(in: self)
+            let p = touchPressure(touch)
+            coordinator.ink.updateStrokeSample(
+                id: activeStrokeID,
+                sampleIndex: sampleIdx,
+                x: Float(loc.x),
+                y: Float(loc.y),
+                pressure: p
+            )
+            if touch.estimatedPropertiesExpectingUpdates.isEmpty {
+                estimationMap.removeValue(forKey: key)
+            }
         }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let coordinator, let active = activeTouch, touches.contains(active) else { return }
-        if coordinator.tool == .pen && activeStrokeID != 0 {
+        let wasPencil = active.type == .pencil
+
+        if activeGestureTool == .eraser {
+            let loc = active.preciseLocation(in: self)
+            if let prev = lastEraserPoint {
+                eraseSegment(from: prev, to: loc)
+            }
+            clearLiveState()
+            if wasPencil { scrollView?.lastPencilEndTime = CACurrentMediaTime() }
+            return
+        }
+
+        if activeGestureTool == .pen && activeStrokeID != 0 {
             var samples: [(UITouch, CGPoint)] = []
             if let coalesced = event?.coalescedTouches(for: active) {
-                samples = coalesced.map { ($0, $0.location(in: self)) }
+                samples = coalesced.map { ($0, $0.preciseLocation(in: self)) }
             }
-            let loc = active.location(in: self)
+            let loc = active.preciseLocation(in: self)
             if samples.last?.1 != loc { samples.append((active, loc)) }
             sendSamples(samples, strokeID: activeStrokeID)
 
-            let zoom = coordinator.readerView?.zoomScale ?? 1.0
-            let epsilon = Float(0.8 / max(zoom * UIScreen.main.scale, 1.0))
+            let zoom = scrollView?.zoomScale ?? 1.0
+            let epsilon = Float(0.75 / max(zoom * UIScreen.main.scale, 1.0))
             coordinator.ink.finalizeStroke(id: activeStrokeID, epsilon: epsilon)
 
-            predictedLayer?.removeFromSuperlayer()
-            if let data = coordinator.ink.strokeData(id: activeStrokeID) {
-                let layer = makeCommittedLayer(data)
-                self.layer.addSublayer(layer)
-                strokeLayers[activeStrokeID] = layer
+            let finalizedData = coordinator.ink.strokeData(id: activeStrokeID)
+            let strokeID = activeStrokeID
+
+            // Atomic swap: remove live chunk layers + predicted tail and add
+            // the committed smooth stroke layer in the exact same transaction.
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if let data = finalizedData {
+                let committed = makeCommittedLayer(data)
+                self.layer.addSublayer(committed)
+                strokeLayers[strokeID] = committed
             }
+            clearLiveStateInternal()
+            CATransaction.commit()
+
             coordinator.bump()
             coordinator.saveSoon()
+        } else {
+            clearLiveState()
         }
-        clearLiveState()
+        if wasPencil { scrollView?.lastPencilEndTime = CACurrentMediaTime() }
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let active = activeTouch, touches.contains(active) else { return }
-        if activeStrokeID != 0 {
+        if activeGestureTool == .pen && activeStrokeID != 0 {
             coordinator?.ink.cancelStroke(id: activeStrokeID)
         }
-        predictedLayer?.removeFromSuperlayer()
         clearLiveState()
     }
 
     private func clearLiveState() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        clearLiveStateInternal()
+        CATransaction.commit()
+    }
+
+    private func clearLiveStateInternal() {
         if panLocked {
-            coordinator?.readerView?.panGestureRecognizer.isEnabled = true
+            scrollView?.panGestureRecognizer.isEnabled = true
             panLocked = false
+        }
+        if scrollView?.activeInkCanvas === self {
+            scrollView?.activeInkCanvas = nil
         }
         activeTouch = nil
         activeStrokeID = 0
+        activeGestureTool = .navigate
+        committedSampleCount = 0
+        estimationMap.removeAll(keepingCapacity: true)
+
+        liveContainerLayer?.removeFromSuperlayer()
+        liveContainerLayer = nil
+        activeChunkLayer = nil
+        activeChunkPath = nil
+        activeChunkSegmentCount = 0
+        predictedLayer?.removeFromSuperlayer()
         predictedLayer = nil
-        if !liveSegments.isEmpty {
-            var rect: CGRect = .null
-            for segment in liveSegments { rect = rect.union(segment.bounds) }
-            liveSegments.removeAll()
-            if !rect.isNull { setNeedsDisplay(rect.insetBy(dx: -2, dy: -2)) }
-        }
-        ribbonLastPoint = nil
-        ribbonLastLeft = nil
-        ribbonLastRight = nil
-        ribbonLastWidth = 0
-        smoothedLiveWidth = nil
-        liveSampleCount = 0
+        cursorLayer?.isHidden = true
+
+        liveLastPoint = nil
+        liveLastWidth = 0
+        liveLastTimestamp = 0
+        liveSmoothedVelocity = 0
+        liveSmoothedWidth = nil
+        liveArcLength = 0
+        lastEraserPoint = nil
+        eraserDidEraseInGesture = false
     }
 
     /// Temporarily stop the reader from pan-scrolling while ink is flowing.
-    /// Finger touches that are *not* drawing never lock the pan, so finger
-    /// scrolling works even in Pen mode.
     private func lockPan() {
+        scrollView?.activeInkCanvas = self
         guard !panLocked else { return }
-        coordinator?.readerView?.panGestureRecognizer.isEnabled = false
+        scrollView?.panGestureRecognizer.isEnabled = false
         panLocked = true
     }
 
-    // MARK: Helpers
+    // MARK: Live Chunked Vector Helpers
+
+    private func makeLiveFillLayer() -> CAShapeLayer {
+        let l = CAShapeLayer()
+        l.actions = Self.noActions
+        l.fillColor = liveOpaqueColor.cgColor
+        l.strokeColor = nil
+        l.contentsScale = displayContentsScale
+        return l
+    }
+
+    private func startNewChunk(in container: CALayer) {
+        let chunk = makeLiveFillLayer()
+        container.addSublayer(chunk)
+        activeChunkLayer = chunk
+        activeChunkPath = CGMutablePath()
+        activeChunkSegmentCount = 0
+    }
+
+    private func appendDotToActiveChunk(center: CGPoint, width: CGFloat) {
+        guard let path = activeChunkPath else { return }
+        let r = max(0.2, width * 0.5)
+        path.addEllipse(in: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
+    }
+
+    /// Appends a bowtie-free tapered capsule connecting `(p0, w0)` to `(p1, w1)`
+    /// plus a round join circle at `p1`. Using the segment's own perpendicular
+    /// normal makes sharp corners and 180° hairpins completely artifact-free.
+    private func appendCapsuleToActiveChunk(from p0: CGPoint, w0: CGFloat, to p1: CGPoint, w1: CGFloat) {
+        guard let path = activeChunkPath else { return }
+        Self.addCapsule(to: path, from: p0, w0: w0, to: p1, w1: w1, includeStartCap: false)
+    }
+
+    private static func addCapsule(to path: CGMutablePath, from p0: CGPoint, w0: CGFloat, to p1: CGPoint, w1: CGFloat, includeStartCap: Bool) {
+        let r0 = max(0.2, w0 * 0.5)
+        let r1 = max(0.2, w1 * 0.5)
+        if includeStartCap {
+            path.addEllipse(in: CGRect(x: p0.x - r0, y: p0.y - r0, width: r0 * 2, height: r0 * 2))
+        }
+        let dx = p1.x - p0.x
+        let dy = p1.y - p0.y
+        let d = (dx * dx + dy * dy).squareRoot()
+        if d > 1e-4 {
+            let nx = -dy / d
+            let ny = dx / d
+            path.move(to: CGPoint(x: p0.x + nx * r0, y: p0.y + ny * r0))
+            path.addLine(to: CGPoint(x: p1.x + nx * r1, y: p1.y + ny * r1))
+            path.addLine(to: CGPoint(x: p1.x - nx * r1, y: p1.y - ny * r1))
+            path.addLine(to: CGPoint(x: p0.x - nx * r0, y: p0.y - ny * r0))
+            path.closeSubpath()
+        }
+        path.addEllipse(in: CGRect(x: p1.x - r1, y: p1.y - r1, width: r1 * 2, height: r1 * 2))
+    }
+
+    private func flushActiveChunkGeometry() {
+        guard let chunk = activeChunkLayer, let path = activeChunkPath else { return }
+        let rawBox = path.boundingBoxOfPath
+        guard !rawBox.isNull, !rawBox.isEmpty else { return }
+        let rect = rawBox.insetBy(dx: -2, dy: -2)
+        var transform = CGAffineTransform(translationX: -rect.origin.x, y: -rect.origin.y)
+        chunk.path = path.copy(using: &transform)
+        chunk.bounds = CGRect(origin: .zero, size: rect.size)
+        chunk.anchorPoint = .zero
+        chunk.position = rect.origin
+        chunk.contentsScale = displayContentsScale
+    }
+
+    private func capsuleChainPath(points: [(CGPoint, CGFloat)]) -> CGPath {
+        let path = CGMutablePath()
+        let n = points.count
+        guard n >= 2 else {
+            if let (c, w) = points.first {
+                let r = max(0.2, w * 0.5)
+                path.addEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2))
+            }
+            return path
+        }
+        for i in 0..<(n - 1) {
+            Self.addCapsule(to: path, from: points[i].0, w0: points[i].1, to: points[i + 1].0, w1: points[i + 1].1, includeStartCap: i == 0)
+        }
+        return path
+    }
+
+    private func updatePredictedLayer(path: CGPath) {
+        guard let layer = predictedLayer else { return }
+        let rawBox = path.boundingBoxOfPath
+        guard !rawBox.isNull, !rawBox.isEmpty else {
+            layer.isHidden = true
+            return
+        }
+        let rect = rawBox.insetBy(dx: -2, dy: -2)
+        var transform = CGAffineTransform(translationX: -rect.origin.x, y: -rect.origin.y)
+        layer.path = path.copy(using: &transform)
+        layer.bounds = CGRect(origin: .zero, size: rect.size)
+        layer.anchorPoint = .zero
+        layer.position = rect.origin
+        layer.contentsScale = displayContentsScale
+        layer.isHidden = false
+    }
+
+    // MARK: Touch Filtering & Width Model (Exact Parity with Rust Core)
 
     private func accepted(_ touch: UITouch) -> Bool {
         guard let coordinator else { return false }
@@ -811,91 +1252,47 @@ final class InkCanvasView: UIView {
         return min(1.0, pressure)
     }
 
-    /// Instantaneous width from pressure (mirrors the Rust final width
-    /// model closely enough that pen-up doesn't visibly change the stroke).
-    private func pressureWidth(for touch: UITouch) -> CGFloat {
-        let p = CGFloat(touchPressure(touch))
-        let w = liveBaseWidth * (0.35 + 0.85 * pow(p, 0.7))
-        return min(liveBaseWidth * 1.7, max(liveBaseWidth * 0.2, w))
+    /// Mirrors `rust-core/src/ink.rs::width_from_pressure_velocity` exactly so
+    /// live strokes match finalized strokes with zero visible pop on pen-up.
+    private func widthFromPressureVelocity(pressure: CGFloat, velocity: CGFloat) -> CGFloat {
+        let speedFactor = 0.45 + 0.55 / (1.0 + velocity / 700.0)
+        let p = min(1.0, max(0.0, pressure))
+        let pressureFactor = 0.35 + 0.85 * pow(p, 0.7)
+        let raw = liveBaseWidth * pressureFactor * speedFactor
+        return max(0.35, min(liveBaseWidth * 1.7, max(liveBaseWidth * 0.2, raw)))
     }
 
-    /// Low-pass-filtered live width with a short pen-down taper. Raw
-    /// 240 Hz pressure noise otherwise makes the ribbon edge lumpy.
-    private func nextLiveWidth(for touch: UITouch) -> CGFloat {
-        let target = pressureWidth(for: touch)
-        let smoothed = smoothedLiveWidth.map { $0 * 0.65 + target * 0.35 } ?? target
-        smoothedLiveWidth = smoothed
-        let ramp = min(1.0, 0.45 + CGFloat(liveSampleCount) * 0.16)
-        liveSampleCount += 1
-        return smoothed * ramp
-    }
-
-    /// Filled ribbon path through points with per-point widths (used for
-    /// the predicted tail preview).
-    private func ribbonPath(points: [(CGPoint, CGFloat)]) -> CGPath {
-        let path = CGMutablePath()
-        let n = points.count
-        guard n >= 2 else {
-            if let (center, width) = points.first {
-                let r = width / 2
-                path.addEllipse(in: CGRect(x: center.x - r, y: center.y - r, width: width, height: width))
+    /// Low-pass-filtered live width with velocity sensitivity and arc-length
+    /// start taper matching the Rust finaliser.
+    private func nextLiveWidth(for touch: UITouch, point: CGPoint, isStart: Bool) -> CGFloat {
+        if !isStart, let prev = liveLastPoint {
+            let dx = point.x - prev.x
+            let dy = point.y - prev.y
+            let dist = (dx * dx + dy * dy).squareRoot()
+            liveArcLength += dist
+            let dt = touch.timestamp - liveLastTimestamp
+            if dt > 0.0005 {
+                let rawV = dist / CGFloat(dt)
+                liveSmoothedVelocity = liveSmoothedVelocity > 0
+                    ? (0.45 * rawV + 0.55 * liveSmoothedVelocity)
+                    : rawV
             }
-            return path
+            liveLastTimestamp = touch.timestamp
         }
-        var left: [CGPoint] = []
-        var right: [CGPoint] = []
-        left.reserveCapacity(n)
-        right.reserveCapacity(n)
-        for i in 0..<n {
-            let prev = i > 0 ? points[i - 1].0 : points[i].0
-            let next = i < n - 1 ? points[i + 1].0 : points[i].0
-            var dx = next.x - prev.x
-            var dy = next.y - prev.y
-            let len = (dx * dx + dy * dy).squareRoot()
-            if len > 0 {
-                dx /= len
-                dy /= len
-            }
-            let nx = len > 0 ? -dy : 0.0
-            let ny = len > 0 ? dx : 1.0
-            let hw = points[i].1 / 2
-            let c = points[i].0
-            left.append(CGPoint(x: c.x + nx * hw, y: c.y + ny * hw))
-            right.append(CGPoint(x: c.x - nx * hw, y: c.y - ny * hw))
-        }
-        path.move(to: left[0])
-        for p in left.dropFirst() { path.addLine(to: p) }
-        for p in right.reversed() { path.addLine(to: p) }
-        path.closeSubpath()
-        return path
-    }
+        let target = widthFromPressureVelocity(pressure: CGFloat(touchPressure(touch)), velocity: liveSmoothedVelocity)
+        let smoothed = liveSmoothedWidth.map { $0 * 0.6 + target * 0.4 } ?? target
+        liveSmoothedWidth = smoothed
 
-    /// Frames the predicted-preview layer to just the predicted tail's
-    /// bounding box (translated path), so updating it per event only
-    /// re-rasterises a few square millimetres instead of the whole page.
-    private func updatePredictedLayer(path: CGPath) {
-        guard let layer = predictedLayer else { return }
-        let pad = layer.lineWidth * 0.75 + 2
-        var rect = path.boundingBox.insetBy(dx: -pad, dy: -pad)
-        rect = rect.intersection(bounds)
-        if rect.isNull || rect.isEmpty {
-            layer.isHidden = true
-            return
-        }
-        let transform = CGAffineTransform(translationX: -rect.origin.x, y: -rect.origin.y)
-        let shifted = CGMutablePath()
-        shifted.addPath(path, transform: transform)
-        layer.path = shifted
-        layer.bounds = CGRect(origin: .zero, size: rect.size)
-        layer.anchorPoint = CGPoint(x: 0, y: 0)
-        layer.position = rect.origin
-        layer.contentsScale = displayContentsScale
-        layer.isHidden = false
+        // Smoothstep arc-length pen-down taper matching Rust's `recompute_widths`.
+        let taperLen = max(liveBaseWidth * 2.5, 6.0)
+        let u = min(1.0, liveArcLength / taperLen)
+        let smoothU = u * u * (3.0 - 2.0 * u)
+        let ramp = 0.50 + 0.50 * smoothU
+        return max(0.35, smoothed * ramp)
     }
 
     private func sendSamples(_ samples: [(UITouch, CGPoint)], strokeID: UInt64) {
         guard let coordinator, !samples.isEmpty else { return }
-        // Reused buffers: no heap allocations on the touch hot path.
         reuseXs.removeAll(keepingCapacity: true)
         reuseYs.removeAll(keepingCapacity: true)
         reusePs.removeAll(keepingCapacity: true)
@@ -905,6 +1302,11 @@ final class InkCanvasView: UIView {
         reusePs.reserveCapacity(samples.count)
         reuseTs.reserveCapacity(samples.count)
         for (touch, p) in samples {
+            let idx = committedSampleCount
+            committedSampleCount &+= 1
+            if let estKey = touch.estimationUpdateIndex, !touch.estimatedPropertiesExpectingUpdates.isEmpty {
+                estimationMap[estKey] = idx
+            }
             reuseXs.append(Float(p.x))
             reuseYs.append(Float(p.y))
             reusePs.append(touchPressure(touch))
@@ -913,173 +1315,292 @@ final class InkCanvasView: UIView {
         coordinator.ink.extendStroke(id: strokeID, xs: reuseXs, ys: reuseYs, pressures: reusePs, tMs: reuseTs)
     }
 
-    private func erase(at point: CGPoint) {
+    // MARK: Eraser
+
+    private func eraserRadius() -> CGFloat {
+        let base = coordinator?.penWidth ?? 3.0
+        return CGFloat(max(12.0, min(36.0, base * 3.0)))
+    }
+
+    private func showEraserCursor(at point: CGPoint) {
+        showCursor(at: point, radius: eraserRadius(),
+                   fillColor: UIColor.systemGray.withAlphaComponent(0.18),
+                   strokeColor: UIColor.label.withAlphaComponent(0.65),
+                   dashed: false)
+    }
+
+    private func eraseSegment(from p0: CGPoint, to p1: CGPoint) {
         guard let coordinator else { return }
-        let radius = Float(max(14.0, coordinator.penWidth * 3))
-        let removed = coordinator.ink.eraseAt(page: pageKey, x: Float(point.x), y: Float(point.y), radius: radius)
+        let radius = Float(eraserRadius())
+        let removed = coordinator.ink.eraseSegment(
+            page: pageKey,
+            x0: Float(p0.x), y0: Float(p0.y),
+            x1: Float(p1.x), y1: Float(p1.y),
+            radius: radius,
+            mergeUndo: eraserDidEraseInGesture
+        )
         guard removed > 0 else { return }
-        // Drop layers for strokes that no longer exist (cheap page scan).
+        eraserDidEraseInGesture = true
         let alive = Set(coordinator.ink.pageStrokeIDs(page: pageKey))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         for (id, layer) in strokeLayers where !alive.contains(id) {
             layer.removeFromSuperlayer()
             strokeLayers.removeValue(forKey: id)
         }
+        CATransaction.commit()
         coordinator.bump()
         coordinator.saveSoon()
     }
 
-    private func makeStrokeLayer(color: UIColor, lineWidth: CGFloat) -> CAShapeLayer {
-        let layer = CAShapeLayer()
-        layer.bounds = bounds
-        layer.anchorPoint = CGPoint(x: 0, y: 0)
-        layer.position = .zero
-        layer.fillColor = nil
-        layer.strokeColor = color.cgColor
-        layer.lineWidth = lineWidth
-        layer.lineCap = .round
-        layer.lineJoin = .round
-        layer.contentsScale = displayContentsScale
-        return layer
-    }
+    // MARK: Committed Stroke Geometry
 
     private func makeCommittedLayer(_ data: RustStrokeData) -> CAShapeLayer {
         let layer = CAShapeLayer()
-        layer.fillColor = data.color.withAlphaComponent(CGFloat(data.opacity)).cgColor
+        layer.actions = Self.noActions
+        // Use opaque fillColor + layer.opacity so overlapping round joins/caps
+        // within a single semi-transparent highlighter stroke never double-blend.
+        layer.fillColor = data.color.withAlphaComponent(1.0).cgColor
+        layer.opacity = data.opacity
         layer.strokeColor = nil
         layer.contentsScale = displayContentsScale
 
         let path = Self.variableWidthPath(xs: data.xs, ys: data.ys, widths: data.widths)
-        let pad = CGFloat(data.baseWidth) * 0.75 + 2
-        var rect = path.boundingBox.insetBy(dx: -pad, dy: -pad)
-        rect = rect.intersection(CGRect(origin: .zero, size: bounds.size))
+        let pad = max(2.0, CGFloat(data.baseWidth) * 0.5 + 2.0)
+        var rect = path.boundingBoxOfPath.insetBy(dx: -pad, dy: -pad)
         if rect.isNull || rect.isEmpty {
-            rect = CGRect(origin: .zero, size: bounds.size)
+            rect = CGRect(origin: .zero, size: CGSize(width: 1, height: 1))
         }
-        // Anchor at top-left so the layer's frame maps 1:1 onto page coords;
-        // the path is translated by -rect.origin to match.
-        let transform = CGAffineTransform(translationX: -rect.origin.x, y: -rect.origin.y)
-        let shifted = CGMutablePath()
-        shifted.addPath(path, transform: transform)
-        layer.path = shifted
+        var transform = CGAffineTransform(translationX: -rect.origin.x, y: -rect.origin.y)
+        layer.path = path.copy(using: &transform)
         layer.bounds = CGRect(origin: .zero, size: rect.size)
-        layer.anchorPoint = CGPoint(x: 0, y: 0)
+        layer.anchorPoint = .zero
         layer.position = rect.origin
         return layer
     }
 
-    /// Filled-outline path for a variable-width stroke: offset both sides by
-    /// the per-point half-width, close the shape, and add round end caps.
+    /// Filled-outline path for a variable-width stroke:
+    /// 1. Deduplicates near-coincident consecutive samples.
+    /// 2. Densifies with **centripetal Catmull-Rom** (α = 0.5), which never
+    ///    overshoots or forms loops across unevenly spaced simplified points.
+    /// 3. Splits smooth offset ribbons at sharp corners / hairpin turns
+    ///    (angle > ~75°) with round join circles so letters like 'M', 'W', 'V',
+    ///    'A', '1', 'Z' never pinch or twist into bowties.
     static func variableWidthPath(xs: [Float], ys: [Float], widths: [Float]) -> CGPath {
         let path = CGMutablePath()
-        let n = min(xs.count, min(ys.count, widths.count))
+        let rawCount = min(xs.count, min(ys.count, widths.count))
+        guard rawCount > 0 else { return path }
+
+        // Deduplicate near-identical consecutive samples.
+        var cleanX: [Float] = []
+        var cleanY: [Float] = []
+        var cleanW: [Float] = []
+        cleanX.reserveCapacity(rawCount)
+        cleanY.reserveCapacity(rawCount)
+        cleanW.reserveCapacity(rawCount)
+        for i in 0..<rawCount {
+            let x = xs[i], y = ys[i], w = max(0.35, widths[i])
+            if let lx = cleanX.last, let ly = cleanY.last {
+                let dx = x - lx, dy = y - ly
+                if dx * dx + dy * dy < 0.0025 { // < 0.05 pt
+                    cleanW[cleanW.count - 1] = max(cleanW[cleanW.count - 1], w)
+                    continue
+                }
+            }
+            cleanX.append(x)
+            cleanY.append(y)
+            cleanW.append(w)
+        }
+
+        let n = cleanX.count
         guard n > 0 else { return path }
         if n == 1 {
-            let r = CGFloat(widths[0]) / 2
-            let c = CGPoint(x: CGFloat(xs[0]), y: CGFloat(ys[0]))
+            let r = CGFloat(cleanW[0]) * 0.5
+            let c = CGPoint(x: CGFloat(cleanX[0]), y: CGFloat(cleanY[0]))
             path.addEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
             return path
         }
-        // Densify via Catmull-Rom so offset edges are smooth curves rather
-        // than chords between sparse simplified points.
-        let dense = densifiedPoints(xs: xs, ys: ys, widths: widths)
+
+        let dense = densifiedPoints(xs: cleanX, ys: cleanY, widths: cleanW)
         let dn = dense.count
-        var left: [CGPoint] = []
-        var right: [CGPoint] = []
-        left.reserveCapacity(dn)
-        right.reserveCapacity(dn)
-        for i in 0..<dn {
-            let prev = i > 0 ? dense[i - 1].point : dense[i].point
-            let next = i < dn - 1 ? dense[i + 1].point : dense[i].point
-            var dx = next.x - prev.x
-            var dy = next.y - prev.y
+        guard dn >= 2 else { return path }
+
+        // Compute unit segment directions for each edge i -> i+1.
+        var segDir: [CGPoint] = []
+        segDir.reserveCapacity(dn - 1)
+        for i in 0..<(dn - 1) {
+            let dx = dense[i + 1].point.x - dense[i].point.x
+            let dy = dense[i + 1].point.y - dense[i].point.y
             let len = (dx * dx + dy * dy).squareRoot()
-            if len > 0 {
-                dx /= len
-                dy /= len
-            }
-            // Normal (-dy, dx); fall back to vertical normal for a dot segment.
-            let nx = len > 0 ? -dy : 0.0
-            let ny = len > 0 ? dx : 1.0
-            let hw = dense[i].width / 2
-            let c = dense[i].point
-            left.append(CGPoint(x: c.x + nx * hw, y: c.y + ny * hw))
-            right.append(CGPoint(x: c.x - nx * hw, y: c.y - ny * hw))
-        }
-        // Smooth offset curves: quadratic through edge midpoints with the
-        // edge points as controls (no faceted polygon corners).
-        path.move(to: left[0])
-        if dn > 2 {
-            for i in 1..<(dn - 1) {
-                let mid = CGPoint(x: (left[i].x + left[i + 1].x) / 2, y: (left[i].y + left[i + 1].y) / 2)
-                path.addQuadCurve(to: mid, control: left[i])
+            if len > 1e-5 {
+                segDir.append(CGPoint(x: dx / len, y: dy / len))
+            } else {
+                segDir.append(segDir.last ?? CGPoint(x: 1, y: 0))
             }
         }
-        path.addLine(to: left[dn - 1])
-        path.addLine(to: right[dn - 1])
-        if dn > 2 {
-            for i in stride(from: dn - 2, through: 1, by: -1) {
-                let mid = CGPoint(x: (right[i].x + right[i - 1].x) / 2, y: (right[i].y + right[i - 1].y) / 2)
-                path.addQuadCurve(to: mid, control: right[i])
+
+        // Partition into smooth runs separated by sharp corners (dot < 0.25, ~75°).
+        var runStart = 0
+        for i in 1..<(dn - 1) {
+            let dPrev = segDir[i - 1]
+            let dNext = segDir[i]
+            let dot = dPrev.x * dNext.x + dPrev.y * dNext.y
+            if dot < 0.25 {
+                appendSmoothRibbon(to: path, dense: dense, segDir: segDir, range: runStart...i)
+                // Round join circle at the sharp corner vertex.
+                let r = dense[i].width * 0.5
+                let c = dense[i].point
+                path.addEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
+                runStart = i
             }
         }
-        path.addLine(to: right[0])
-        path.closeSubpath()
-        // Round caps.
+        appendSmoothRibbon(to: path, dense: dense, segDir: segDir, range: runStart...(dn - 1))
+
+        // Round start and end caps.
         for entry in [dense[0], dense[dn - 1]] {
-            let r = entry.width / 2
+            let r = entry.width * 0.5
             let c = entry.point
             path.addEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
         }
         return path
     }
 
-    /// Catmull-Rom densification of a stroke polyline: inserts interpolated
-    /// points at ≤2 pt spacing (widths lerped), so downstream offset curves
-    /// are smooth even where the simplified stroke has sparse samples.
+    private static func appendSmoothRibbon(
+        to path: CGMutablePath,
+        dense: [(point: CGPoint, width: CGFloat)],
+        segDir: [CGPoint],
+        range: ClosedRange<Int>
+    ) {
+        let lo = range.lowerBound
+        let hi = range.upperBound
+        let count = hi - lo + 1
+        guard count >= 2 else { return }
+
+        var left: [CGPoint] = []
+        var right: [CGPoint] = []
+        left.reserveCapacity(count)
+        right.reserveCapacity(count)
+
+        for i in lo...hi {
+            let tx: CGFloat
+            let ty: CGFloat
+            if i == lo {
+                tx = segDir[i].x
+                ty = segDir[i].y
+            } else if i == hi {
+                tx = segDir[i - 1].x
+                ty = segDir[i - 1].y
+            } else {
+                let ax = segDir[i - 1].x + segDir[i].x
+                let ay = segDir[i - 1].y + segDir[i].y
+                let alen = (ax * ax + ay * ay).squareRoot()
+                if alen > 1e-5 {
+                    tx = ax / alen
+                    ty = ay / alen
+                } else {
+                    tx = segDir[i].x
+                    ty = segDir[i].y
+                }
+            }
+            let nx = -ty
+            let ny = tx
+            let hw = dense[i].width * 0.5
+            let c = dense[i].point
+            left.append(CGPoint(x: c.x + nx * hw, y: c.y + ny * hw))
+            right.append(CGPoint(x: c.x - nx * hw, y: c.y - ny * hw))
+        }
+
+        path.move(to: left[0])
+        if count > 2 {
+            for i in 1..<(count - 1) {
+                let mid = CGPoint(x: (left[i].x + left[i + 1].x) * 0.5, y: (left[i].y + left[i + 1].y) * 0.5)
+                path.addQuadCurve(to: mid, control: left[i])
+            }
+        }
+        path.addLine(to: left[count - 1])
+        path.addLine(to: right[count - 1])
+        if count > 2 {
+            for i in stride(from: count - 2, through: 1, by: -1) {
+                let mid = CGPoint(x: (right[i].x + right[i - 1].x) * 0.5, y: (right[i].y + right[i - 1].y) * 0.5)
+                path.addQuadCurve(to: mid, control: right[i])
+            }
+        }
+        path.addLine(to: right[0])
+        path.closeSubpath()
+    }
+
+    /// Centripetal Catmull-Rom (α = 0.5) densification of a stroke polyline:
+    /// inserts interpolated points at ≤2 pt spacing (widths lerped) without
+    /// ever forming overshoot loops or cusps on unevenly spaced RDP segments.
     static func densifiedPoints(xs: [Float], ys: [Float], widths: [Float]) -> [(point: CGPoint, width: CGFloat)] {
         let n = min(xs.count, min(ys.count, widths.count))
         guard n >= 2 else { return [] }
         func pt(_ i: Int) -> CGPoint { CGPoint(x: CGFloat(xs[i]), y: CGFloat(ys[i])) }
         var out: [(CGPoint, CGFloat)] = []
         out.reserveCapacity(n * 2)
+        func unitDir(_ a: CGPoint, _ b: CGPoint) -> CGPoint? {
+            let dx = b.x - a.x, dy = b.y - a.y
+            let d = hypot(dx, dy)
+            return d > 1e-5 ? CGPoint(x: dx / d, y: dy / d) : nil
+        }
         for i in 0..<(n - 1) {
-            let p0 = pt(max(0, i - 1))
             let p1 = pt(i)
             let p2 = pt(i + 1)
-            let p3 = pt(min(n - 1, i + 2))
-            let dist = (p2.x - p1.x) * (p2.x - p1.x) + (p2.y - p1.y) * (p2.y - p1.y)
-            let steps = min(16, max(1, Int(dist.squareRoot() / 2)))
+            let curDir = unitDir(p1, p2)
+            // Reflect phantom endpoints at stroke ends AND at sharp corners
+            // (angle > ~75°) so straight lines entering sharp corners (e.g.
+            // 'L', 'M', 'W', boxes) never bulge or overshoot.
+            var p0 = i > 0 ? pt(i - 1) : CGPoint(x: 2 * p1.x - p2.x, y: 2 * p1.y - p2.y)
+            if i > 0, let cur = curDir, let prev = unitDir(pt(i - 1), p1),
+               (prev.x * cur.x + prev.y * cur.y) < 0.25 {
+                p0 = CGPoint(x: 2 * p1.x - p2.x, y: 2 * p1.y - p2.y)
+            }
+            var p3 = i + 2 < n ? pt(i + 2) : CGPoint(x: 2 * p2.x - p1.x, y: 2 * p2.y - p1.y)
+            if i + 2 < n, let cur = curDir, let next = unitDir(p2, pt(i + 2)),
+               (cur.x * next.x + cur.y * next.y) < 0.25 {
+                p3 = CGPoint(x: 2 * p2.x - p1.x, y: 2 * p2.y - p1.y)
+            }
+
+            let dist = hypot(p2.x - p1.x, p2.y - p1.y)
+            let steps = min(20, max(1, Int((dist / 2.0).rounded(.up))))
             let w1 = CGFloat(widths[i])
             let w2 = CGFloat(widths[i + 1])
             for s in 0..<steps {
-                let t = CGFloat(s) / CGFloat(steps)
-                out.append((catmullRom(p0, p1, p2, p3, t), w1 + (w2 - w1) * t))
+                let u = CGFloat(s) / CGFloat(steps)
+                let p = s == 0 ? p1 : centripetalCatmullRom(p0, p1, p2, p3, u: u)
+                out.append((p, w1 + (w2 - w1) * u))
             }
         }
         out.append((pt(n - 1), CGFloat(widths[n - 1])))
         return out
     }
 
-    private static func catmullRom(_ p0: CGPoint, _ p1: CGPoint, _ p2: CGPoint, _ p3: CGPoint, _ t: CGFloat) -> CGPoint {
-        let t2 = t * t
-        let t3 = t2 * t
-        func comp(_ a: CGFloat, _ b: CGFloat, _ c: CGFloat, _ d: CGFloat) -> CGFloat {
-            0.5 * ((2 * b) + (-a + c) * t + (2 * a - 5 * b + 4 * c - d) * t2 + (-a + 3 * b - 3 * c + d) * t3)
+    /// Barry-Goldman centripetal Catmull-Rom evaluation (α = 0.5).
+    private static func centripetalCatmullRom(
+        _ p0: CGPoint, _ p1: CGPoint, _ p2: CGPoint, _ p3: CGPoint, u: CGFloat
+    ) -> CGPoint {
+        func knot(_ a: CGPoint, _ b: CGPoint) -> CGFloat {
+            let d = hypot(b.x - a.x, b.y - a.y)
+            return max(1e-4, d.squareRoot()) // d^0.5 (centripetal)
         }
-        return CGPoint(
-            x: comp(p0.x, p1.x, p2.x, p3.x),
-            y: comp(p0.y, p1.y, p2.y, p3.y)
-        )
-    }
-}
+        let t0: CGFloat = 0
+        let t1 = t0 + knot(p0, p1)
+        let t2 = t1 + knot(p1, p2)
+        let t3 = t2 + knot(p2, p3)
+        let t = t1 + u * (t2 - t1)
 
-// MARK: - Apple Pencil hardware gestures
+        func lerp(_ a: CGPoint, _ b: CGPoint, _ ta: CGFloat, _ tb: CGFloat) -> CGPoint {
+            let denom = tb - ta
+            guard abs(denom) > 1e-6 else { return a }
+            let k = (t - ta) / denom
+            return CGPoint(x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k)
+        }
 
-extension InkCanvasView: UIPencilInteractionDelegate {
-    /// Double-tap the pencil (Pencil 2) toggles between pen and eraser,
-    /// matching the behaviour of Notes/GoodNotes-style apps.
-    func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
-        guard let coordinator else { return }
-        coordinator.tool = coordinator.tool == .eraser ? .pen : .eraser
+        let a1 = lerp(p0, p1, t0, t1)
+        let a2 = lerp(p1, p2, t1, t2)
+        let a3 = lerp(p2, p3, t2, t3)
+        let b1 = lerp(a1, a2, t0, t2)
+        let b2 = lerp(a2, a3, t1, t3)
+        return lerp(b1, b2, t1, t2)
     }
 }

@@ -113,6 +113,23 @@ pub extern "C" fn prink_extend_stroke(
 }
 
 #[no_mangle]
+pub extern "C" fn prink_update_stroke_sample(
+    ptr: *mut PrInkDocument,
+    id: u64,
+    sample_index: u32,
+    x: f32,
+    y: f32,
+    pressure: f32,
+) -> c_int {
+    match with_doc(ptr, |d| {
+        d.update_stroke_sample(id, sample_index as usize, x, y, pressure)
+    }) {
+        Some(true) => OK,
+        _ => ERR,
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn prink_finalize_stroke(
     ptr: *mut PrInkDocument,
     id: u64,
@@ -287,6 +304,24 @@ pub extern "C" fn prink_erase_at(
     radius: f32,
 ) -> u32 {
     with_doc(ptr, |d| d.erase_at(page, x, y, radius).len() as u32).unwrap_or(u32::MAX)
+}
+
+#[no_mangle]
+pub extern "C" fn prink_erase_segment(
+    ptr: *mut PrInkDocument,
+    page: u32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: f32,
+    merge_undo: c_int,
+) -> u32 {
+    with_doc(ptr, |d| {
+        d.erase_segment(page, x0, y0, x1, y1, radius, merge_undo != 0)
+            .len() as u32
+    })
+    .unwrap_or(u32::MAX)
 }
 
 #[no_mangle]

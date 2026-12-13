@@ -27,6 +27,11 @@ int32_t prink_extend_stroke(PrInkDocument *doc, uint64_t stroke_id,
                               const float *xs, const float *ys,
                               const float *pressures, const uint32_t *t_ms,
                               uint32_t count);
+// Update an existing sample in a live stroke (for Apple Pencil estimated
+// property updates). Returns 0 on success, -1 on error.
+int32_t prink_update_stroke_sample(PrInkDocument *doc, uint64_t stroke_id,
+                                   uint32_t sample_index, float x, float y,
+                                   float pressure);
 // Pen-up: smooth + simplify (epsilon in page points) + record undo.
 int32_t prink_finalize_stroke(PrInkDocument *doc, uint64_t stroke_id, float epsilon);
 int32_t prink_cancel_stroke(PrInkDocument *doc, uint64_t stroke_id);
@@ -55,6 +60,9 @@ uint64_t prink_version(PrInkDocument *doc);
 
 // --- Editing ----------------------------------------------------------------
 uint32_t prink_erase_at(PrInkDocument *doc, uint32_t page, float x, float y, float radius);
+uint32_t prink_erase_segment(PrInkDocument *doc, uint32_t page,
+                             float x0, float y0, float x1, float y1,
+                             float radius, int32_t merge_undo);
 uint32_t prink_clear_page(PrInkDocument *doc, uint32_t page);
 uint64_t prink_undo(PrInkDocument *doc);
 uint64_t prink_redo(PrInkDocument *doc);

@@ -20,15 +20,18 @@ enum PDFExportError: LocalizedError {
 
 /// Flattens a document (PDF pages and/or blank pages) into a brand-new PDF:
 /// every page is redrawn with CoreGraphics (`PDFPage.draw` for PDF pages,
-/// the template paths for blank pages), original annotations are repainted,
-/// then each stroke is filled as a variable-width outline — converted from
-/// display coordinates to native PDF space by the Rust core
-/// (`prink_display_to_pdf`), which handles 0/90/180/270° page rotation.
+/// the template paths for blank pages), then each stroke is filled as a
+/// variable-width outline.
 ///
-/// The result is a self-contained PDF that renders identically in any
-/// viewer (no annotation-object compatibility surprises).
+/// Note on PDFKit coordinates: `PDFPage.draw(with: .cropBox, to:)` already
+/// applies both `-cropBox.origin` and `page.rotation`, painting the upright
+/// displayed page into `(0, 0, displaySize.width, displaySize.height)` in
+/// Quartz bottom-left user space (and includes existing annotations when
+/// `displaysAnnotations` is true). Ink is stored in upright display points
+/// (origin top-left, y down), so flipping y via `displayToPDF(..., rotation: 0)`
+/// aligns strokes identically across 0/90/180/270° pages and non-zero crop boxes.
 enum PDFExporter {
-    static func export(source: URL?, slots: [PageSlot], ink: RustInkDocument) throws -> URL {
+    static func export(source: URL?, title: String? = nil, slots: [PageSlot], ink: RustInkDocument) throws -> URL {
         guard !slots.isEmpty else { throw PDFExportError.noPages }
         let document: PDFDocument?
         if let source {
@@ -44,8 +47,17 @@ enum PDFExporter {
         let exportsDir = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Exports", isDirectory: true)
         try fileManager.createDirectory(at: exportsDir, withIntermediateDirectories: true)
-        let baseName = source?.deletingPathExtension().lastPathComponent ?? "Notebook"
-        let outputURL = exportsDir.appendingPathComponent("\(baseName)_annotated.pdf")
+
+        let rawBaseName: String
+        if let source {
+            rawBaseName = source.deletingPathExtension().lastPathComponent
+        } else if let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            rawBaseName = title
+        } else {
+            rawBaseName = "Notebook"
+        }
+        let safeBaseName = sanitizeFilename(rawBaseName)
+        let outputURL = exportsDir.appendingPathComponent("\(safeBaseName)_annotated.pdf")
         if fileManager.fileExists(atPath: outputURL.path) {
             try fileManager.removeItem(at: outputURL)
         }
@@ -53,46 +65,48 @@ enum PDFExporter {
         guard let consumer = CGDataConsumer(url: outputURL as CFURL) else {
             throw PDFExportError.cannotCreateContext
         }
-        var mediaBox = CGRect(origin: .zero, size: nativeSize(for: slots[0], document: document))
-        guard let context = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
+        var initialMediaBox = CGRect(origin: .zero, size: displayedSize(for: slots[0], document: document))
+        let docInfo: [String: Any] = [
+            kCGPDFContextTitle as String: "\(rawBaseName) — annotated",
+            kCGPDFContextCreator as String: "Prink"
+        ]
+        guard let context = CGContext(consumer: consumer, mediaBox: &initialMediaBox, docInfo as CFDictionary) else {
             throw PDFExportError.cannotCreateContext
         }
 
-        for (slotIndex, slot) in slots.enumerated() {
+        for slot in slots {
             switch slot {
             case .pdf(let pdfIndex):
                 guard let document, let page = document.page(at: pdfIndex) else { continue }
-                let displayBox = page.bounds(for: .cropBox)
-                let rotation = page.rotation
-                let native = nativeSize(displaySize: displayBox.size, rotation: rotation)
-                let originX = displayBox.minX
-                let originY = displayBox.minY
-
+                let size = displayedSize(for: page)
+                var pageRect = CGRect(origin: .zero, size: size)
+                let boxData = Data(bytes: &pageRect, count: MemoryLayout<CGRect>.size) as CFData
                 let info: [String: Any] = [
-                    kCGPDFContextMediaBox as String: [NSNumber(value: Double(originX)), NSNumber(value: Double(originY)), NSNumber(value: Double(originX + native.width)), NSNumber(value: Double(originY + native.height))] as CFArray,
-                    kCGPDFContextTitle as String: (slotIndex == 0 ? "\(baseName) — annotated" : "")
+                    kCGPDFContextMediaBox as String: boxData
                 ]
                 context.beginPDFPage(info as CFDictionary)
+                context.saveGState()
+                context.setFillColor(UIColor.white.cgColor)
+                context.fill(pageRect)
+                // `PDFPage.draw(with: .cropBox, to:)` applies page rotation,
+                // cropBox translation, and renders page annotations automatically.
                 page.draw(with: .cropBox, to: context)
-                for annotation in page.annotations {
-                    annotation.draw(with: .cropBox, in: context)
-                }
-                drawInk(pageKey: UInt32(pdfIndex), ink: ink, nativeSize: native,
-                        originX: originX, originY: originY, rotation: rotation, into: context)
+                context.restoreGState()
+                drawInk(pageKey: UInt32(pdfIndex), ink: ink, displaySize: size, into: context)
                 context.endPDFPage()
 
             case .blank(let key, let style, let width, let height):
                 let size = CGSize(width: width, height: height)
+                var pageRect = CGRect(origin: .zero, size: size)
+                let boxData = Data(bytes: &pageRect, count: MemoryLayout<CGRect>.size) as CFData
                 let info: [String: Any] = [
-                    kCGPDFContextMediaBox as String: [NSNumber(value: 0.0), NSNumber(value: 0.0), NSNumber(value: Double(width)), NSNumber(value: Double(height))] as CFArray,
-                    kCGPDFContextTitle as String: (slotIndex == 0 ? "\(baseName) — annotated" : "")
+                    kCGPDFContextMediaBox as String: boxData
                 ]
                 context.beginPDFPage(info as CFDictionary)
                 context.setFillColor(UIColor.white.cgColor)
-                context.fill(CGRect(origin: .zero, size: size))
+                context.fill(pageRect)
                 drawTemplate(style: style, size: size, into: context)
-                drawInk(pageKey: key, ink: ink, nativeSize: size,
-                        originX: 0, originY: 0, rotation: 0, into: context)
+                drawInk(pageKey: key, ink: ink, displaySize: size, into: context)
                 context.endPDFPage()
             }
         }
@@ -105,24 +119,34 @@ enum PDFExporter {
         return outputURL
     }
 
-    private static func nativeSize(for slot: PageSlot, document: PDFDocument?) -> CGSize {
+    static func displayedSize(for page: PDFPage) -> CGSize {
+        let box = page.bounds(for: .cropBox)
+        let r = ((page.rotation % 360) + 360) % 360
+        if r == 90 || r == 270 {
+            return CGSize(width: box.height, height: box.width)
+        }
+        return box.size
+    }
+
+    private static func displayedSize(for slot: PageSlot, document: PDFDocument?) -> CGSize {
         switch slot {
         case .pdf(let index):
             guard let document, let page = document.page(at: index) else {
                 return CGSize(width: 612, height: 792)
             }
-            return nativeSize(displaySize: page.bounds(for: .cropBox).size, rotation: page.rotation)
+            return displayedSize(for: page)
         case .blank(_, _, let width, let height):
             return CGSize(width: width, height: height)
         }
     }
 
-    private static func nativeSize(displaySize: CGSize, rotation: Int) -> CGSize {
-        let r = ((rotation % 360) + 360) % 360
-        if r == 90 || r == 270 {
-            return CGSize(width: displaySize.height, height: displaySize.width)
-        }
-        return displaySize
+    private static func sanitizeFilename(_ name: String) -> String {
+        let invalid = CharacterSet(charactersIn: "/:\\?%*|\"<>")
+        let cleaned = name
+            .components(separatedBy: invalid)
+            .joined(separator: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "Notebook" : cleaned
     }
 
     /// Draws a blank-page template. Template paths live in display
@@ -143,30 +167,38 @@ enum PDFExporter {
         context.restoreGState()
     }
 
-    private static func drawInk(pageKey: UInt32, ink: RustInkDocument, nativeSize: CGSize,
-                                originX: CGFloat, originY: CGFloat, rotation: Int, into context: CGContext) {
+    private static func drawInk(pageKey: UInt32, ink: RustInkDocument, displaySize: CGSize, into context: CGContext) {
         let ids = ink.pageStrokeIDs(page: pageKey)
         guard !ids.isEmpty else { return }
-        let pageRect = CGRect(x: originX, y: originY, width: nativeSize.width, height: nativeSize.height)
+        let pageRect = CGRect(origin: .zero, size: displaySize)
 
         for id in ids {
             guard let data = ink.strokeData(id: id) else { continue }
             var xs = data.xs
             var ys = data.ys
+            // Both PDF pages (via `page.draw`) and blank pages are upright in
+            // `(0, 0, displaySize.width, displaySize.height)` with y pointing up.
             RustInkDocument.displayToPDF(xs: &xs, ys: &ys,
-                                         pageWidth: Float(nativeSize.width),
-                                         pageHeight: Float(nativeSize.height),
-                                         rotationDegrees: Int32(rotation))
-            for i in xs.indices {
-                xs[i] += Float(originX)
-                ys[i] += Float(originY)
-            }
+                                         pageWidth: Float(displaySize.width),
+                                         pageHeight: Float(displaySize.height),
+                                         rotationDegrees: 0)
             let path = InkCanvasView.variableWidthPath(xs: xs, ys: ys, widths: data.widths)
             context.saveGState()
             context.clip(to: pageRect)
-            context.setFillColor(data.color.withAlphaComponent(CGFloat(data.opacity)).cgColor)
-            context.addPath(path)
-            context.fillPath()
+            if data.opacity < 0.999 {
+                // Transparency layer prevents double-blending where a
+                // semi-transparent highlighter stroke crosses itself or joins.
+                context.setAlpha(CGFloat(data.opacity))
+                context.beginTransparencyLayer(in: pageRect, auxiliaryInfo: nil)
+                context.setFillColor(data.color.withAlphaComponent(1.0).cgColor)
+                context.addPath(path)
+                context.fillPath()
+                context.endTransparencyLayer()
+            } else {
+                context.setFillColor(data.color.withAlphaComponent(1.0).cgColor)
+                context.addPath(path)
+                context.fillPath()
+            }
             context.restoreGState()
         }
     }

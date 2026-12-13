@@ -70,6 +70,11 @@ final class RustInkDocument: @unchecked Sendable {
     }
 
     @discardableResult
+    func updateStrokeSample(id: UInt64, sampleIndex: UInt32, x: Float, y: Float, pressure: Float) -> Bool {
+        prink_update_stroke_sample(ptr, id, sampleIndex, x, y, pressure) == 0
+    }
+
+    @discardableResult
     func finalizeStroke(id: UInt64, epsilon: Float) -> Int {
         Int(prink_finalize_stroke(ptr, id, epsilon))
     }
@@ -98,7 +103,9 @@ final class RustInkDocument: @unchecked Sendable {
         let color = prink_stroke_color(ptr, id)
         let baseWidth = prink_stroke_base_width(ptr, id)
         let opacity = prink_stroke_opacity(ptr, id)
-        guard page != UInt32.max, color != UInt32.max, baseWidth.isFinite, opacity.isFinite else { return nil }
+        // Note: do NOT reject `color == UInt32.max` — 0xFFFFFFFF is valid opaque white!
+        // `page != UInt32.max` and finite `baseWidth`/`opacity` already verify stroke existence.
+        guard page != UInt32.max, baseWidth.isFinite, opacity.isFinite else { return nil }
 
         let need = prink_stroke_point_count(ptr, id)
         if need == 0 || need == UInt32.max { return nil }
@@ -126,6 +133,11 @@ final class RustInkDocument: @unchecked Sendable {
     @discardableResult
     func eraseAt(page: UInt32, x: Float, y: Float, radius: Float) -> UInt32 {
         prink_erase_at(ptr, page, x, y, radius)
+    }
+
+    @discardableResult
+    func eraseSegment(page: UInt32, x0: Float, y0: Float, x1: Float, y1: Float, radius: Float, mergeUndo: Bool) -> UInt32 {
+        prink_erase_segment(ptr, page, x0, y0, x1, y1, radius, mergeUndo ? 1 : 0)
     }
 
     @discardableResult
