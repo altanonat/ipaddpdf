@@ -59,8 +59,15 @@ what must be Apple-native (PDF rendering, gestures, file UI).
 * Pencil settings (colour, width, opacity, tool, finger toggle) are
   remembered across launches
 * Autosaved notes per document (reopen a PDF and your ink is there)
+* **Blank pages, OneNote-style**: start a notebook from an empty page or
+  insert a blank page before/after the current page (page menu), with
+  selectable styles — Blank, Ruled, Squared, Dotted, Cornell — in A4 or
+  Letter. Delete the current page from the same menu. Page order and
+  styles persist per document; ink is keyed by stable page IDs, so
+  inserting/deleting pages never disturbs other pages' notes
 * **Export PDF with notes**: flattened, self-contained PDF (original
-  annotations repainted too), shareable via the iOS share sheet
+  annotations repainted too, blank pages exported with their templates),
+  shareable via the iOS share sheet
 
 Known limits of this first version: no text selection/search, no two-page
 land­scape mode, whole-page rendering (not tiled) capped at 4096 px per

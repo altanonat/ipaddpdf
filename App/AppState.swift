@@ -1,3 +1,4 @@
+import PDFKit
 import SwiftUI
 import UIKit
 
@@ -48,6 +49,15 @@ final class InkCoordinator: ObservableObject {
     var ink = RustInkDocument()
     private(set) var sidecarURL: URL?
 
+    // MARK: Notebook structure (PDF pages + blank pages)
+
+    /// Ordered pages of the current document.
+    @Published var slots: [PageSlot] = []
+    @Published private(set) var documentTitle: String?
+    private(set) var manifestURL: URL?
+    private(set) var sourcePDFURL: URL?
+    private var nextBlankKey: UInt32 = PageSlot.firstBlankKey
+
     weak var readerView: FastReaderScrollView?
 
     private let saveQueue = DispatchQueue(label: "prink.save", qos: .utility)
@@ -97,19 +107,87 @@ final class InkCoordinator: ObservableObject {
 
     // MARK: - Document wiring
 
-    /// Point the coordinator at a new document's sidecar (loading existing
-    /// notes when the file is present and valid).
-    func prepareInk(sidecarURL: URL) {
+    /// Point the coordinator at a new document: load its ink sidecar and
+    /// its page manifest. Documents without a manifest yet (older PDFs)
+    /// get a manifest derived from their PDF pages, so existing notes are
+    /// preserved untouched. `initialSlots` is used for brand-new blank
+    /// notebooks.
+    func prepareDocument(pdfURL: URL?, sidecarURL: URL, manifestURL: URL,
+                         title: String, initialSlots: [PageSlot] = []) {
         self.sidecarURL = sidecarURL
+        self.manifestURL = manifestURL
+        self.sourcePDFURL = pdfURL
+        self.documentTitle = title
         pendingSave?.cancel()
+
         if FileManager.default.fileExists(atPath: sidecarURL.path),
            let loaded = RustInkDocument(path: sidecarURL.path) {
             ink = loaded
         } else {
             ink = RustInkDocument()
         }
+
+        if let data = try? Data(contentsOf: manifestURL),
+           let manifest = try? JSONDecoder().decode(NotebookManifest.self, from: data) {
+            slots = manifest.slots
+            nextBlankKey = max(manifest.nextBlankKey, PageSlot.firstBlankKey)
+            documentTitle = manifest.title
+        } else if !initialSlots.isEmpty {
+            slots = initialSlots
+            nextBlankKey = PageSlot.firstBlankKey + UInt32(initialSlots.count)
+            saveManifest()
+        } else if let pdfURL, let doc = PDFDocument(url: pdfURL) {
+            slots = (0..<doc.pageCount).map { .pdf(index: $0) }
+            nextBlankKey = PageSlot.firstBlankKey
+            saveManifest()
+        } else {
+            slots = []
+            nextBlankKey = PageSlot.firstBlankKey
+        }
         bump()
         readerView?.reloadVisiblePages()
+    }
+
+    private func saveManifest() {
+        guard let manifestURL, let documentTitle else { return }
+        let manifest = NotebookManifest(title: documentTitle, slots: slots, nextBlankKey: nextBlankKey)
+        guard let data = try? JSONEncoder().encode(manifest) else { return }
+        let tmp = manifestURL.appendingPathExtension("tmp")
+        do {
+            try data.write(to: tmp, options: .atomic)
+            if FileManager.default.fileExists(atPath: manifestURL.path) {
+                try FileManager.default.removeItem(at: manifestURL)
+            }
+            try FileManager.default.moveItem(at: tmp, to: manifestURL)
+        } catch {
+            print("[prink] manifest save failed: \(error)")
+        }
+    }
+
+    /// Insert a blank page before/after the page currently on screen.
+    func insertBlankPage(style: PageStyle, size: PageSizeOption, before: Bool) {
+        let key = nextBlankKey
+        nextBlankKey += 1
+        let slot = PageSlot.blank(key: key, style: style,
+                                  width: Double(size.size.width), height: Double(size.size.height))
+        let current = readerView?.currentPageIndex ?? (before ? 0 : slots.count)
+        let at = before ? current : current + 1
+        slots.insert(slot, at: min(max(at, 0), slots.count))
+        saveManifest()
+        readerView?.applySlots(slots)
+        bump()
+    }
+
+    /// Remove the page currently on screen (with its notes). The last
+    /// remaining page cannot be deleted.
+    func deleteCurrentPage() {
+        guard slots.count > 1, let idx = readerView?.currentPageIndex, slots.indices.contains(idx) else { return }
+        let removed = slots.remove(at: idx)
+        _ = ink.clearPage(removed.rustKey)
+        saveManifest()
+        readerView?.applySlots(slots)
+        bump()
+        saveSoon()
     }
 
     func bump() {
@@ -146,9 +224,10 @@ final class InkCoordinator: ObservableObject {
     }
 
     func clearCurrentPage() {
-        guard let page = readerView?.currentPageIndex else { return }
-        guard ink.clearPage(UInt32(page)) > 0 else { return }
-        readerView?.reloadPage(page)
+        guard let slotIndex = readerView?.currentPageIndex,
+              let key = readerView?.currentRustPageKey() else { return }
+        guard ink.clearPage(key) > 0 else { return }
+        readerView?.reloadPage(slotIndex)
         bump()
         saveSoon()
     }

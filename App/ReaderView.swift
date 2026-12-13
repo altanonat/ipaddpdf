@@ -5,11 +5,13 @@ import UIKit
 // MARK: - ReaderView (SwiftUI wrapper)
 
 struct ReaderView: UIViewRepresentable {
-    let documentURL: URL
+    /// Nil for a blank-only notebook (no underlying PDF file).
+    let documentURL: URL?
     let coordinator: InkCoordinator
 
     final class Coordinator {
         var loadedURL: URL?
+        var loadedSlots: [PageSlot] = []
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -18,10 +20,10 @@ struct ReaderView: UIViewRepresentable {
         let view = FastReaderScrollView()
         view.coordinator = coordinator
         coordinator.readerView = view
-        if let doc = PDFDocument(url: documentURL) {
-            view.setDocument(doc)
-            context.coordinator.loadedURL = documentURL
-        }
+        let doc = documentURL.flatMap { PDFDocument(url: $0) }
+        view.setContent(pdfDocument: doc, slots: coordinator.slots)
+        context.coordinator.loadedURL = documentURL
+        context.coordinator.loadedSlots = coordinator.slots
         view.applyTool(coordinator.tool)
         return view
     }
@@ -31,9 +33,12 @@ struct ReaderView: UIViewRepresentable {
         coordinator.readerView = uiView
         if context.coordinator.loadedURL != documentURL {
             context.coordinator.loadedURL = documentURL
-            if let doc = PDFDocument(url: documentURL) {
-                uiView.setDocument(doc)
-            }
+            let doc = documentURL.flatMap { PDFDocument(url: $0) }
+            uiView.setContent(pdfDocument: doc, slots: coordinator.slots)
+            context.coordinator.loadedSlots = coordinator.slots
+        } else if context.coordinator.loadedSlots != coordinator.slots {
+            context.coordinator.loadedSlots = coordinator.slots
+            uiView.applySlots(coordinator.slots)
         }
     }
 }
@@ -56,8 +61,9 @@ struct ReaderView: UIViewRepresentable {
 final class FastReaderScrollView: UIScrollView {
     weak var coordinator: InkCoordinator?
 
-    private(set) var pages: [PDFPage] = []
-    private var pageSizes: [CGSize] = []     // displayed crop-box size per page
+    private(set) var slots: [PageSlot] = []
+    private var pdfPages: [PDFPage] = []
+    private var pageSizes: [CGSize] = []     // displayed size per slot
     private var pageOffsets: [CGFloat] = []  // y origin of each page in content coords
     private var maxPageWidth: CGFloat = 0
 
@@ -94,26 +100,72 @@ final class FastReaderScrollView: UIScrollView {
 
     // MARK: Document
 
-    func setDocument(_ doc: PDFDocument?) {
+    func setContent(pdfDocument doc: PDFDocument?, slots newSlots: [PageSlot]) {
         for pv in pageViews.values { pv.removeFromSuperview() }
         pageViews.removeAll()
         lastVisibleRange = nil
-        pages = []
+        pdfPages = []
         pageSizes = []
         pageOffsets = []
+        slots = newSlots
         documentRef = doc
-        guard let doc else {
+        if let doc {
+            pdfPages = (0..<doc.pageCount).compactMap { doc.page(at: $0) }
+        }
+        guard !slots.isEmpty else {
             contentView.frame = .zero
             contentSize = .zero
             return
         }
-        pages = (0..<doc.pageCount).compactMap { doc.page(at: $0) }
-        pageSizes = pages.map { $0.bounds(for: .cropBox).size }
-        maxPageWidth = pageSizes.map(\.width).max() ?? 0
+        computePageSizes()
         needsFit = true
         relayoutContent()
         if bounds.width > 0 { fitWidth(animated: false) }
         updateVisiblePages(forceRender: true)
+    }
+
+    /// Slot list changed (blank page inserted/deleted): rebuild layout and
+    /// page views, keeping the reader on the same page at the same zoom.
+    func applySlots(_ newSlots: [PageSlot]) {
+        let anchorIndex = min(currentPageIndex ?? 0, max(0, newSlots.count - 1))
+        let anchorZoom = zoomScale
+        for pv in pageViews.values { pv.removeFromSuperview() }
+        pageViews.removeAll()
+        lastVisibleRange = nil
+        slots = newSlots
+        guard !slots.isEmpty else {
+            contentView.frame = .zero
+            contentSize = .zero
+            return
+        }
+        computePageSizes()
+        relayoutContent()
+        if anchorZoom > 0 { setZoomScale(anchorZoom, animated: false) }
+        if pageOffsets.indices.contains(anchorIndex) {
+            let y = max(0, pageOffsets[anchorIndex] * anchorZoom - 12)
+            setContentOffset(CGPoint(x: contentOffset.x, y: y), animated: false)
+        }
+        updateVisiblePages(forceRender: true)
+    }
+
+    private func computePageSizes() {
+        pageSizes = slots.map { slot in
+            switch slot {
+            case .pdf(let index):
+                return pdfPages.indices.contains(index)
+                    ? pdfPages[index].bounds(for: .cropBox).size
+                    : CGSize(width: 612, height: 792)
+            case .blank(_, _, let width, let height):
+                return CGSize(width: width, height: height)
+            }
+        }
+        maxPageWidth = pageSizes.map(\.width).max() ?? 0
+    }
+
+    /// Rust ink key for the page currently centred on screen.
+    func currentRustPageKey() -> UInt32? {
+        guard let idx = currentPageIndex, slots.indices.contains(idx) else { return nil }
+        return slots[idx].rustKey
     }
 
     func applyTool(_ tool: InkTool) {
@@ -132,7 +184,7 @@ final class FastReaderScrollView: UIScrollView {
     }
 
     var currentPageIndex: Int? {
-        guard !pages.isEmpty else { return nil }
+        guard !slots.isEmpty else { return nil }
         let midY = visibleContentRect().midY
         return pageIndex(atY: midY)
     }
@@ -163,7 +215,7 @@ final class FastReaderScrollView: UIScrollView {
         if bounds.size != lastBoundsSize {
             let hadSize = lastBoundsSize != .zero
             lastBoundsSize = bounds.size
-            if documentRef != nil {
+            if !slots.isEmpty {
                 relayoutContent()
                 if needsFit {
                     fitWidth(animated: false)
@@ -176,10 +228,10 @@ final class FastReaderScrollView: UIScrollView {
     }
 
     private func relayoutContent() {
-        guard !pages.isEmpty else { return }
+        guard !slots.isEmpty else { return }
         pageOffsets.removeAll(keepingCapacity: true)
         var y = topMargin
-        for i in pages.indices {
+        for i in slots.indices {
             pageOffsets.append(y)
             y += pageSizes[i].height + spacing
         }
@@ -214,7 +266,7 @@ final class FastReaderScrollView: UIScrollView {
 
     private func pageIndex(atY y: CGFloat) -> Int {
         var lo = 0
-        var hi = pages.count - 1
+        var hi = slots.count - 1
         var ans = 0
         while lo <= hi {
             let mid = (lo + hi) / 2
@@ -229,12 +281,12 @@ final class FastReaderScrollView: UIScrollView {
     }
 
     private func visibleRange(expansionScreens: CGFloat) -> Range<Int>? {
-        guard !pages.isEmpty, bounds.height > 0 else { return nil }
+        guard !slots.isEmpty, bounds.height > 0 else { return nil }
         var rect = visibleContentRect()
         rect.origin.y -= rect.height * expansionScreens
         rect.size.height *= 1 + expansionScreens * 2
         let start = max(0, pageIndex(atY: rect.minY) - 1)
-        let end = min(pages.count, pageIndex(atY: rect.maxY) + 2)
+        let end = min(slots.count, pageIndex(atY: rect.maxY) + 2)
         guard end > start else { return nil }
         return start..<end
     }
@@ -244,14 +296,14 @@ final class FastReaderScrollView: UIScrollView {
     }
 
     private func updateVisiblePages(forceRender: Bool) {
-        guard !pages.isEmpty, bounds.width > 0 else { return }
+        guard !slots.isEmpty, bounds.width > 0 else { return }
         guard let range = visibleRange(expansionScreens: 1.2) else { return }
         if !forceRender, let last = lastVisibleRange, last == range { return }
         lastVisibleRange = range
 
         // Drop page views that are far off screen (bounded memory).
         let keepLo = max(0, range.lowerBound - 3)
-        let keepHi = min(pages.count, range.upperBound + 3)
+        let keepHi = min(slots.count, range.upperBound + 3)
         for idx in Array(pageViews.keys) where idx < keepLo || idx >= keepHi {
             pageViews[idx]?.removeFromSuperview()
             pageViews.removeValue(forKey: idx)
@@ -269,9 +321,10 @@ final class FastReaderScrollView: UIScrollView {
 
     private func ensurePageView(_ idx: Int) -> PageView {
         if let existing = pageViews[idx] { return existing }
-        let pv = PageView(pageIndex: idx, pageSize: pageSizes[idx], frame: frame(forPage: idx))
+        let slot = slots[idx]
+        let pv = PageView(pageIndex: idx, pageSize: pageSizes[idx], frame: frame(forPage: idx), blankStyle: slot.blankStyle)
         pv.inkCanvas.coordinator = coordinator
-        pv.inkCanvas.pageIndex = idx
+        pv.inkCanvas.pageKey = slot.rustKey
         pv.updateInkScale(zoomScale)
         contentView.addSubview(pv)
         pageViews[idx] = pv
@@ -282,13 +335,19 @@ final class FastReaderScrollView: UIScrollView {
     private func requestRender(_ idx: Int, into pv: PageView) {
         let bucket = scaleBucket
         pv.requestedBucket = bucket
-        let key = NSNumber(value: idx * 1_000_000 + bucket)
+        // Blank pages draw their template as vector layers — no raster.
+        guard case .pdf(let pdfIndex) = slots[idx], pdfPages.indices.contains(pdfIndex) else {
+            pv.imageView.image = nil
+            pv.renderedBucket = bucket
+            return
+        }
+        let key = NSNumber(value: pdfIndex * 1_000_000 + bucket)
         if let cached = imageCache.object(forKey: key) {
             pv.imageView.image = cached
             pv.renderedBucket = bucket
             return
         }
-        let page = pages[idx]
+        let page = pdfPages[pdfIndex]
         let sizePt = pageSizes[idx]
         // Render at the current zoom (times screen scale), capped to a
         // 4096 px longest edge to bound memory on huge pages.
@@ -335,7 +394,7 @@ final class PageView: UIView {
     var renderedBucket = 0
     var requestedBucket = 0
 
-    init(pageIndex: Int, pageSize: CGSize, frame: CGRect) {
+    init(pageIndex: Int, pageSize: CGSize, frame: CGRect, blankStyle: PageStyle? = nil) {
         self.pageIndex = pageIndex
         self.pageSize = pageSize
         inkCanvas = InkCanvasView(frame: CGRect(origin: .zero, size: pageSize))
@@ -348,6 +407,26 @@ final class PageView: UIView {
         imageView.contentMode = .scaleToFill
         imageView.isUserInteractionEnabled = false
         addSubview(imageView)
+
+        if let blankStyle {
+            let drawing = TemplateRenderer.drawing(style: blankStyle, size: pageSize)
+            let strokeLayer = CAShapeLayer()
+            strokeLayer.frame = bounds
+            strokeLayer.path = drawing.stroke
+            strokeLayer.strokeColor = TemplateRenderer.lineColor.cgColor
+            strokeLayer.lineWidth = 0.75
+            strokeLayer.fillColor = nil
+            strokeLayer.contentsScale = UIScreen.main.scale
+            layer.addSublayer(strokeLayer)
+            let fillLayer = CAShapeLayer()
+            fillLayer.frame = bounds
+            fillLayer.path = drawing.fill
+            fillLayer.fillColor = TemplateRenderer.lineColor.cgColor
+            fillLayer.strokeColor = nil
+            fillLayer.contentsScale = UIScreen.main.scale
+            layer.addSublayer(fillLayer)
+        }
+
         addSubview(inkCanvas)
     }
 
@@ -373,7 +452,8 @@ final class PageView: UIView {
 ///   variable widths) and replaced by a single filled-outline shape layer.
 final class InkCanvasView: UIView {
     weak var coordinator: InkCoordinator?
-    var pageIndex: Int = 0
+    /// Rust ink key for this page slot (PDF index or stable blank key).
+    var pageKey: UInt32 = 0
 
     private var strokeLayers: [UInt64: CAShapeLayer] = [:]
     private var liveLayer: CAShapeLayer?
@@ -411,7 +491,7 @@ final class InkCanvasView: UIView {
 
     func reloadStrokes() {
         guard let coordinator else { return }
-        let ids = coordinator.ink.pageStrokeIDs(page: UInt32(pageIndex))
+        let ids = coordinator.ink.pageStrokeIDs(page: pageKey)
         let wanted = Set(ids)
         for (id, layer) in strokeLayers where !wanted.contains(id) {
             layer.removeFromSuperlayer()
@@ -454,7 +534,7 @@ final class InkCanvasView: UIView {
         let opacity = Float(min(1.0, max(0.05, coordinator.penOpacity)))
         let startMs = UInt64(max(0, touch.timestamp * 1000))
         let id = coordinator.ink.beginStroke(
-            page: UInt32(pageIndex),
+            page: pageKey,
             colorARGB: color.argbValue,
             baseWidth: Float(coordinator.penWidth),
             opacity: opacity,
@@ -647,10 +727,10 @@ final class InkCanvasView: UIView {
     private func erase(at point: CGPoint) {
         guard let coordinator else { return }
         let radius = Float(max(14.0, coordinator.penWidth * 3))
-        let removed = coordinator.ink.eraseAt(page: UInt32(pageIndex), x: Float(point.x), y: Float(point.y), radius: radius)
+        let removed = coordinator.ink.eraseAt(page: pageKey, x: Float(point.x), y: Float(point.y), radius: radius)
         guard removed > 0 else { return }
         // Drop layers for strokes that no longer exist (cheap page scan).
-        let alive = Set(coordinator.ink.pageStrokeIDs(page: UInt32(pageIndex)))
+        let alive = Set(coordinator.ink.pageStrokeIDs(page: pageKey))
         for (id, layer) in strokeLayers where !alive.contains(id) {
             layer.removeFromSuperlayer()
             strokeLayers.removeValue(forKey: id)

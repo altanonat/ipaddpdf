@@ -14,6 +14,8 @@
 		B5 /* ReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5 /* ReaderView.swift */; };
 		B6 /* PDFExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = F6 /* PDFExporter.swift */; };
 		B7 /* PDFKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = FF /* PDFKit.framework */; };
+		B8 /* Notebook.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10 /* Notebook.swift */; };
+		B9 /* TemplatePicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = F11 /* TemplatePicker.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -28,6 +30,8 @@
 		F9 /* prink.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = prink.h; sourceTree = "<group>"; };
 		FA /* build-rust.sh */ = {isa = PBXFileReference; lastKnownFileType = text.script.sh; path = build-rust.sh; sourceTree = "<group>"; };
 		FB /* libprink_core.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; path = libprink_core.a; sourceTree = "<group>"; };
+		F10 /* Notebook.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Notebook.swift; sourceTree = "<group>"; };
+		F11 /* TemplatePicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TemplatePicker.swift; sourceTree = "<group>"; };
 		FF /* PDFKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = PDFKit.framework; path = System/Library/Frameworks/PDFKit.framework; sourceTree = SDKROOT; };
 		PR1 /* PDFReader.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PDFReader.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -64,6 +68,8 @@
 				F4 /* RustBridge.swift */,
 				F5 /* ReaderView.swift */,
 				F6 /* PDFExporter.swift */,
+				F10 /* Notebook.swift */,
+				F11 /* TemplatePicker.swift */,
 				F7 /* BridgingHeader.h */,
 				F8 /* Info.plist */,
 			);
@@ -195,6 +201,8 @@
 				B4 /* RustBridge.swift in Sources */,
 				B5 /* ReaderView.swift in Sources */,
 				B6 /* PDFExporter.swift in Sources */,
+				B8 /* Notebook.swift in Sources */,
+				B9 /* TemplatePicker.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
