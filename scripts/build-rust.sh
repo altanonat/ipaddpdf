@@ -8,7 +8,10 @@ if [ "${ACTION:-}" = "indexbuild" ]; then
     exit 0
 fi
 
-RUST_DIR="${SRCROOT:?SRCROOT is not set}/rust-core"
+# SRCROOT is provided by Xcode; fall back to this script's parent directory
+# when run manually or from CI.
+SRCROOT="${SRCROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
+RUST_DIR="$SRCROOT/rust-core"
 OUT_DIR="${SRCROOT}/BundleLibraries"
 mkdir -p "$OUT_DIR"
 
