@@ -9,12 +9,12 @@ enum InkTool: String, CaseIterable {
 }
 
 /// Owns the Rust ink document and all drawing settings. Pencil settings
-/// (colour, width, opacity, tool, finger-drawing) persist in UserDefaults
-/// and are restored on launch — the last colour you picked is the colour
-/// you start with next time.
+/// (colour, width, opacity, finger-drawing) persist in UserDefaults and
+/// are restored on launch — the last colour you picked is the colour you
+/// start with next time. The tool itself always starts in Pen mode so the
+/// pencil writes immediately.
 final class InkCoordinator: ObservableObject {
     private enum Keys {
-        static let tool = "prink.tool"
         static let colorRed = "prink.color.red"
         static let colorGreen = "prink.color.green"
         static let colorBlue = "prink.color.blue"
@@ -25,10 +25,7 @@ final class InkCoordinator: ObservableObject {
     }
 
     @Published var tool: InkTool = .pen {
-        didSet {
-            UserDefaults.standard.set(tool.rawValue, forKey: Keys.tool)
-            readerView?.applyTool(tool)
-        }
+        didSet { readerView?.applyTool(tool) }
     }
     @Published var inkColor: Color = .red {
         didSet { saveColor() }
@@ -74,9 +71,7 @@ final class InkCoordinator: ObservableObject {
 
     private func loadSettings() {
         let defaults = UserDefaults.standard
-        if let raw = defaults.string(forKey: Keys.tool), let saved = InkTool(rawValue: raw) {
-            tool = saved
-        }
+        // Deliberately not restoring the tool: always start in Pen mode.
         if defaults.object(forKey: Keys.colorRed) != nil {
             let restored = UIColor(
                 red: defaults.double(forKey: Keys.colorRed),
@@ -146,6 +141,19 @@ final class InkCoordinator: ObservableObject {
         }
         bump()
         readerView?.reloadVisiblePages()
+    }
+
+    /// Forget the current document entirely (used after deleting a notebook).
+    func clearDocument() {
+        slots = []
+        documentTitle = nil
+        manifestURL = nil
+        sourcePDFURL = nil
+        sidecarURL = nil
+        nextBlankKey = PageSlot.firstBlankKey
+        pendingSave?.cancel()
+        ink = RustInkDocument()
+        bump()
     }
 
     private func saveManifest() {

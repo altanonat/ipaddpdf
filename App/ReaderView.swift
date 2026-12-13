@@ -84,6 +84,10 @@ final class FastReaderScrollView: UIScrollView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         delegate = self
+        // We arbitrate touches by type (see shouldReceive below): the pan
+        // gesture only ever receives finger/mouse touches, so a pencil
+        // touch can never start scrolling instead of drawing.
+        panGestureRecognizer.delegate = self
         backgroundColor = .systemGray5
         minimumZoomScale = 0.4
         maximumZoomScale = 6.0
@@ -370,7 +374,17 @@ final class FastReaderScrollView: UIScrollView {
     }
 }
 
-extension FastReaderScrollView: UIScrollViewDelegate {
+extension FastReaderScrollView: UIScrollViewDelegate, UIGestureRecognizerDelegate {
+    /// Pencil touches never reach the pan recogniser — they belong to the
+    /// ink canvas. Finger (and mouse) touches pan scroll as usual, so
+    /// scrolling and writing work simultaneously, decided by touch type.
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if gestureRecognizer === panGestureRecognizer {
+            return touch.type != .pencil
+        }
+        return true
+    }
+
     func viewForZooming(in scrollView: UIScrollView) -> UIView? { contentView }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {

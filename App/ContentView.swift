@@ -16,6 +16,7 @@ struct ContentView: View {
     @State private var libraryNotebooks: [LibraryNotebook] = []
     @State private var showImporter = false
     @State private var showTemplatePicker = false
+    @State private var showPenSettings = false
     @State private var templateTarget: TemplateTarget = .newNotebook
     @State private var exportURL: URL?
     @State private var showShare = false
@@ -34,17 +35,18 @@ struct ContentView: View {
     var body: some View {
         let _ = coordinator.revision  // refresh undo/redo enable-state
         NavigationStack {
-            Group {
-                if hasDocument {
-                    ReaderView(documentURL: documentURL, coordinator: coordinator)
-                        .ignoresSafeArea(edges: .bottom)
-                } else {
-                    libraryView
+            VStack(spacing: 0) {
+                topMenuBar
+                Divider()
+                Group {
+                    if hasDocument {
+                        ReaderView(documentURL: documentURL, coordinator: coordinator)
+                    } else {
+                        libraryView
+                    }
                 }
             }
-            .navigationTitle(coordinator.documentTitle ?? "PDF Reader")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { toolbarContent }
+            .toolbar(.hidden, for: .navigationBar)
             .fileImporter(isPresented: $showImporter, allowedContentTypes: [.pdf], allowsMultipleSelection: false) { result in
                 switch result {
                 case .success(let urls):
@@ -75,90 +77,215 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Toolbar
+    // MARK: - Top menu bar (always visible, part of the layout — not an overlay)
 
-    @ToolbarContentBuilder
-    private var toolbarContent: some ToolbarContent {
-        ToolbarItemGroup(placement: .topBarLeading) {
+    private var topMenuBar: some View {
+        Group {
+            if hasDocument {
+                ViewThatFits(in: .horizontal) {
+                    topMenuFull
+                    topMenuCompact
+                }
+            } else {
+                topMenuSimple
+            }
+        }
+        .background(Color(uiColor: .systemBackground))
+    }
+
+    private var topMenuSimple: some View {
+        HStack(spacing: 10) {
             Button { showImporter = true } label: {
                 Label("Open PDF", systemImage: "folder")
             }
-            if hasDocument {
-                Picker("Tool", selection: $coordinator.tool) {
-                    ForEach(InkTool.allCases, id: \.self) { tool in
-                        Text(tool.rawValue).tag(tool)
+            .buttonStyle(.bordered)
+            Text("PDF Reader")
+                .font(.headline)
+            Spacer()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    private var topMenuFull: some View {
+        HStack(spacing: 10) {
+            Button { showImporter = true } label: {
+                Label("Open PDF", systemImage: "folder")
+            }
+            .buttonStyle(.bordered)
+
+            Text(coordinator.documentTitle ?? "")
+                .font(.headline)
+                .lineLimit(1)
+                .frame(maxWidth: 170, alignment: .leading)
+
+            toolPicker
+            ColorPicker("Ink color", selection: $coordinator.inkColor, supportsOpacity: false)
+                .labelsHidden()
+            penSettingsButton
+            fingerToggle
+            pageMenu
+
+            Spacer(minLength: 8)
+
+            undoRedoButtons
+            zoomButtons
+
+            Menu {
+                Button(role: .destructive) { coordinator.clearCurrentPage() } label: {
+                    Label("Clear notes on current page", systemImage: "trash")
+                }
+                if notebookFolder != nil {
+                    Button(role: .destructive) { deleteCurrentNotebook() } label: {
+                        Label("Delete this notebook", systemImage: "note.text.badge.minus")
                     }
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 270)
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
+            .buttonStyle(.bordered)
 
-                ColorPicker("Ink color", selection: $coordinator.inkColor, supportsOpacity: false)
-                    .labelsHidden()
+            Button { exportPDF() } label: {
+                Label("Export", systemImage: "square.and.arrow.up")
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
 
-                Slider(value: $coordinator.penWidth, in: 0.8...10.0)
-                    .frame(width: 100)
-                    .disabled(coordinator.tool != .pen)
-                    .accessibilityLabel("Pen width")
+    private var topMenuCompact: some View {
+        HStack(spacing: 8) {
+            Button { showImporter = true } label: {
+                Image(systemName: "folder")
+            }
+            .buttonStyle(.bordered)
+            .help("Open PDF")
 
-                Slider(value: $coordinator.penOpacity, in: 0.15...1.0)
-                    .frame(width: 80)
-                    .disabled(coordinator.tool != .pen)
-                    .accessibilityLabel("Pen opacity")
+            toolPicker
+            ColorPicker("Ink color", selection: $coordinator.inkColor, supportsOpacity: false)
+                .labelsHidden()
+            penSettingsButton
+            pageMenu
 
+            Spacer(minLength: 4)
+
+            undoRedoButtons
+
+            Button { exportPDF() } label: {
+                Image(systemName: "square.and.arrow.up")
+            }
+            .buttonStyle(.borderedProminent)
+            .help("Export PDF with notes")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+    }
+
+    private var toolPicker: some View {
+        Picker("Tool", selection: $coordinator.tool) {
+            ForEach(InkTool.allCases, id: \.self) { tool in
+                Text(tool.rawValue).tag(tool)
+            }
+        }
+        .pickerStyle(.segmented)
+        .frame(width: 215)
+    }
+
+    private var penSettingsButton: some View {
+        Button { showPenSettings = true } label: {
+            Image(systemName: "slider.horizontal.3")
+        }
+        .buttonStyle(.bordered)
+        .help("Pen width and opacity")
+        .accessibilityLabel("Pen settings")
+        .popover(isPresented: $showPenSettings) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Pen settings")
+                    .font(.headline)
+                LabeledContent("Width") {
+                    Slider(value: $coordinator.penWidth, in: 0.8...10.0)
+                        .frame(width: 180)
+                        .disabled(coordinator.tool != .pen)
+                }
+                LabeledContent("Opacity") {
+                    Slider(value: $coordinator.penOpacity, in: 0.15...1.0)
+                        .frame(width: 180)
+                        .disabled(coordinator.tool != .pen)
+                }
                 Toggle(isOn: $coordinator.allowFingerDrawing) {
-                    Image(systemName: "hand.draw")
+                    Label("Draw with finger (off = finger scrolls)", systemImage: "hand.draw")
                 }
-                .toggleStyle(.button)
-                .help("Draw with finger (when off: finger scrolls, pencil draws)")
-                .accessibilityLabel("Draw with finger")
+                Text("The pencil always writes in Pen mode. Double-tap the pencil to switch pen/eraser.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(16)
+            .frame(width: 300)
+        }
+    }
 
-                Menu {
-                    Button {
-                        templateTarget = .beforeCurrent
-                        showTemplatePicker = true
-                    } label: {
-                        Label("Insert page before current", systemImage: "arrow.up.to.line")
-                    }
-                    Button {
-                        templateTarget = .afterCurrent
-                        showTemplatePicker = true
-                    } label: {
-                        Label("Insert page after current", systemImage: "arrow.down.to.line")
-                    }
-                    Divider()
-                    Button(role: .destructive) {
-                        coordinator.deleteCurrentPage()
-                    } label: {
-                        Label("Delete current page", systemImage: "trash")
-                    }
-                    .disabled(coordinator.slots.count <= 1)
-                } label: {
-                    Image(systemName: "doc.badge.plus")
-                }
-                .help("Add or delete pages")
-            }
+    private var fingerToggle: some View {
+        Toggle(isOn: $coordinator.allowFingerDrawing) {
+            Image(systemName: "hand.draw")
         }
-        ToolbarItemGroup(placement: .topBarTrailing) {
-            if hasDocument {
-                Button { coordinator.undo() } label: { Image(systemName: "arrow.uturn.backward") }
-                    .disabled(!coordinator.canUndo)
-                Button { coordinator.redo() } label: { Image(systemName: "arrow.uturn.forward") }
-                    .disabled(!coordinator.canRedo)
-                Button { coordinator.readerView?.zoom(by: 1.3) } label: { Image(systemName: "plus.magnifyingglass") }
-                Button { coordinator.readerView?.zoom(by: 1 / 1.3) } label: { Image(systemName: "minus.magnifyingglass") }
-                Button { coordinator.readerView?.zoomToFit() } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
-                Menu {
-                    Button(role: .destructive) { coordinator.clearCurrentPage() } label: {
-                        Label("Clear notes on current page", systemImage: "trash")
-                    }
-                    Button { exportPDF() } label: {
-                        Label("Export PDF with notes", systemImage: "square.and.arrow.up")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                } primaryAction: { exportPDF() }
+        .toggleStyle(.switch)
+        .labelsHidden()
+        .accessibilityLabel("Draw with finger")
+        .help("Draw with finger (when off: finger scrolls, pencil draws)")
+    }
+
+    private var pageMenu: some View {
+        Menu {
+            Button {
+                templateTarget = .beforeCurrent
+                showTemplatePicker = true
+            } label: {
+                Label("Insert page before current", systemImage: "arrow.up.to.line")
             }
+            Button {
+                templateTarget = .afterCurrent
+                showTemplatePicker = true
+            } label: {
+                Label("Insert page after current", systemImage: "arrow.down.to.line")
+            }
+            Divider()
+            Button(role: .destructive) {
+                coordinator.deleteCurrentPage()
+            } label: {
+                Label("Delete current page", systemImage: "trash")
+            }
+            .disabled(coordinator.slots.count <= 1)
+        } label: {
+            Image(systemName: "doc.badge.plus")
         }
+        .buttonStyle(.bordered)
+        .help("Add or delete pages")
+        .accessibilityLabel("Pages menu")
+    }
+
+    private var undoRedoButtons: some View {
+        HStack(spacing: 8) {
+            Button { coordinator.undo() } label: { Image(systemName: "arrow.uturn.backward") }
+                .disabled(!coordinator.canUndo)
+                .help("Undo")
+            Button { coordinator.redo() } label: { Image(systemName: "arrow.uturn.forward") }
+                .disabled(!coordinator.canRedo)
+                .help("Redo")
+        }
+        .buttonStyle(.bordered)
+    }
+
+    private var zoomButtons: some View {
+        HStack(spacing: 8) {
+            Button { coordinator.readerView?.zoom(by: 1.3) } label: { Image(systemName: "plus.magnifyingglass") }
+                .help("Zoom in")
+            Button { coordinator.readerView?.zoom(by: 1 / 1.3) } label: { Image(systemName: "minus.magnifyingglass") }
+                .help("Zoom out")
+            Button { coordinator.readerView?.zoomToFit() } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
+                .help("Fit page width")
+        }
+        .buttonStyle(.bordered)
     }
 
     // MARK: - Empty state / library
@@ -193,6 +320,16 @@ struct ContentView: View {
                     } label: {
                         Label(item.title, systemImage: "note.text")
                     }
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) { deleteNotebook(item) } label: {
+                            Label("Delete", systemImage: "trash")
+                        }
+                    }
+                    .contextMenu {
+                        Button(role: .destructive) { deleteNotebook(item) } label: {
+                            Label("Delete notebook", systemImage: "trash")
+                        }
+                    }
                 }
                 .frame(maxWidth: 560, maxHeight: 200)
                 .listStyle(.insetGrouped)
@@ -206,6 +343,16 @@ struct ContentView: View {
                         openExisting(url)
                     } label: {
                         Label(url.lastPathComponent, systemImage: "doc.text")
+                    }
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) { deleteImportedPDF(url) } label: {
+                            Label("Delete", systemImage: "trash")
+                        }
+                    }
+                    .contextMenu {
+                        Button(role: .destructive) { deleteImportedPDF(url) } label: {
+                            Label("Delete PDF and its notes", systemImage: "trash")
+                        }
                     }
                 }
                 .frame(maxWidth: 560, maxHeight: 320)
@@ -332,6 +479,27 @@ struct ContentView: View {
         case .afterCurrent:
             coordinator.insertBlankPage(style: style, size: size, before: false)
         }
+    }
+
+    private func deleteNotebook(_ item: LibraryNotebook) {
+        let folder = item.url.deletingLastPathComponent()
+        try? FileManager.default.removeItem(at: folder)
+        refreshLibrary()
+    }
+
+    private func deleteImportedPDF(_ url: URL) {
+        // Imported PDFs live alone in a per-import folder (with sidecars).
+        try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+        refreshLibrary()
+    }
+
+    private func deleteCurrentNotebook() {
+        guard let folder = notebookFolder else { return }
+        try? FileManager.default.removeItem(at: folder)
+        coordinator.clearDocument()
+        documentURL = nil
+        notebookFolder = nil
+        refreshLibrary()
     }
 
     // MARK: - Export
