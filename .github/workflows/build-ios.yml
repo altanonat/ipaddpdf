@@ -46,7 +46,9 @@ jobs:
         run: ./scripts/build-rust.sh
 
       - name: Build app (unsigned)
+        shell: bash
         run: |
+          set +e
           xcodebuild build \
             -project PDFReader.xcodeproj \
             -scheme PDFReader \
@@ -56,7 +58,27 @@ jobs:
             -derivedDataPath build/DerivedData \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY=""
+            CODE_SIGN_IDENTITY="" \
+            > "$RUNNER_TEMP/xcodebuild.log" 2>&1
+          status=$?
+          set -e
+          # Surface every compiler/project error as a workflow annotation so
+          # it is visible without downloading raw logs.
+          grep -E "error:" "$RUNNER_TEMP/xcodebuild.log" | head -n 60 | while IFS= read -r line; do
+            esc=$(printf '%s' "$line" | sed 's/%/%25/g')
+            echo "::error::$esc"
+          done || true
+          tail -n 40 "$RUNNER_TEMP/xcodebuild.log"
+          exit $status
+
+      - name: Upload Xcode build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: ${{ runner.temp }}/xcodebuild.log
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Package .ipa
         run: |
